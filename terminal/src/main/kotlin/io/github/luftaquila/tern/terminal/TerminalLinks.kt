@@ -7,11 +7,19 @@ package io.github.luftaquila.tern.terminal
 /** Cells [startCol, endCol) of [row] (a row as for [TerminalEmulator.getRow]) that show part of a link. */
 class LinkSpan(val row: Int, val startCol: Int, val endCol: Int)
 
-/** A web address on the screen: [url] as written there, and the cells that show it from top to bottom. */
-class TerminalLink(val url: String, val spans: List<LinkSpan>)
+/**
+ * A web address on the screen and the cells that show it from top to bottom. [url] is written in
+ * those cells, or with [isHyperlink] it is the target a program gave them (OSC 8) and they may
+ * show any text.
+ */
+class TerminalLink(val url: String, val spans: List<LinkSpan>, val isHyperlink: Boolean = false)
 
 /**
- * Finds web addresses (http and https) in the text of a [TerminalEmulator].
+ * Finds web addresses (http and https) on the screen of a [TerminalEmulator]: the targets of
+ * hyperlinks ([TerminalRow.getHyperlink]) and, in cells without one, addresses in the text.
+ *
+ * A hyperlink covers the cells with its target in the touched row and in the rows right above and
+ * below that hold it too.
  *
  * An address may run over several rows. Rows the terminal wrapped itself ([TerminalRow.isWrapped])
  * are one line. Programs that wrap their own text (a pane of tmux or vim, a table cell, an
@@ -40,7 +48,9 @@ object TerminalLinks {
     fun linkAt(em: TerminalEmulator, row: Int, col: Int): TerminalLink? {
         if (row < -em.historySize || row >= em.rows) return null
         val line = em.getRow(row)
-        if (col < 0 || col >= line.columns || !isAddressChar(cellChar(line, col))) return null
+        if (col < 0 || col >= line.columns) return null
+        line.getHyperlink(col)?.let { return hyperlinkAt(em, row, it) }
+        if (!isAddressChar(cellChar(line, col))) return null
 
         var left = col
         while (left > 0 && !isVerticalLine(em, row, left - 1)) left--
@@ -93,20 +103,39 @@ object TerminalLinks {
     /**
      * The link under the first cell of a range of cells, or else the first link that begins inside
      * the range. The range runs from ([startRow], [startCol]) to ([endRow], [endCol]) exclusive,
-     * row by row like a text selection.
+     * row by row like a text selection. With [written] only links whose cells show their address
+     * ([showsAddress]) count.
      */
-    fun firstLinkIn(em: TerminalEmulator, startRow: Int, startCol: Int, endRow: Int, endCol: Int): TerminalLink? {
+    fun firstLinkIn(
+        em: TerminalEmulator,
+        startRow: Int,
+        startCol: Int,
+        endRow: Int,
+        endCol: Int,
+        written: Boolean = false,
+    ): TerminalLink? {
         val first = maxOf(startRow, -em.historySize)
         val last = minOf(endRow, em.rows - 1)
         if (first > last) return null
         val firstCol = if (first == startRow) startCol.coerceAtLeast(0) else 0
-        linkAt(em, first, firstCol)?.let { return it }
+        fun linkOf(row: Int, col: Int): TerminalLink? =
+            linkAt(em, row, col)?.takeIf { !written || !it.isHyperlink || showsAddress(em, it) }
+        linkOf(first, firstCol)?.let { return it }
         for (row in first..last) {
             val line = em.getRow(row)
             val from = if (row == first) firstCol else 0
             val to = if (row == endRow) minOf(endCol, line.columns) else line.columns
-            for (c in from until to) {
-                if (startsAddress(line, c, line.columns)) linkAt(em, row, c)?.let { return it }
+            var c = from
+            while (c < to) {
+                val target = line.getHyperlink(c)
+                if (target != null) {
+                    linkOf(row, c)?.let { return it }
+                    // The rest of this link's cells in the row give the same answer.
+                    while (c < to && line.getHyperlink(c) == target) c++
+                    continue
+                }
+                if (startsAddress(line, c, line.columns)) linkOf(row, c)?.let { return it }
+                c++
             }
         }
         return null
@@ -124,8 +153,21 @@ object TerminalLinks {
         return if (end > 0) joined.substring(0, end) else null
     }
 
-    /** Whether the cells of [link], each row moved down by [rowShift], still show its address. */
+    /** Whether the cells of [link], each row moved down by [rowShift], are still its cells. */
     fun isShown(em: TerminalEmulator, link: TerminalLink, rowShift: Int = 0): Boolean {
+        if (!link.isHyperlink) return showsAddress(em, link, rowShift)
+        for (s in link.spans) {
+            val row = s.row + rowShift
+            if (row < -em.historySize || row >= em.rows) return false
+            val line = em.getRow(row)
+            if (s.endCol > line.columns) return false
+            for (c in s.startCol until s.endCol) if (line.getHyperlink(c) != link.url) return false
+        }
+        return true
+    }
+
+    /** Whether the text in the cells of [link], each row moved down by [rowShift], is its address. */
+    fun showsAddress(em: TerminalEmulator, link: TerminalLink, rowShift: Int = 0): Boolean {
         var i = 0
         for (s in link.spans) {
             val row = s.row + rowShift
@@ -138,6 +180,39 @@ object TerminalLinks {
             }
         }
         return i == link.url.length
+    }
+
+    /** Whether [target] of a hyperlink is a web address: http or https and printable ASCII only. */
+    internal fun isWebAddress(target: String): Boolean {
+        val scheme = SCHEMES.firstOrNull { target.startsWith(it, ignoreCase = true) } ?: return false
+        return target.length > scheme.length && target.all { it in '!'..'~' }
+    }
+
+    private fun hyperlinkAt(em: TerminalEmulator, row: Int, target: String): TerminalLink {
+        var top = row
+        while (row - top < MAX_ROWS && top > -em.historySize && hasHyperlink(em.getRow(top - 1), target)) top--
+        var bottom = row
+        while (bottom - row < MAX_ROWS && bottom < em.rows - 1 && hasHyperlink(em.getRow(bottom + 1), target)) bottom++
+        val spans = ArrayList<LinkSpan>()
+        for (r in top..bottom) {
+            val line = em.getRow(r)
+            var c = 0
+            while (c < line.columns) {
+                if (line.getHyperlink(c) != target) {
+                    c++
+                    continue
+                }
+                val start = c
+                while (c < line.columns && line.getHyperlink(c) == target) c++
+                spans += LinkSpan(r, start, c)
+            }
+        }
+        return TerminalLink(target, spans, isHyperlink = true)
+    }
+
+    private fun hasHyperlink(line: TerminalRow, target: String): Boolean {
+        for (c in 0 until line.columns) if (line.getHyperlink(c) == target) return true
+        return false
     }
 
     // ---- rows that belong together ---------------------------------------------------------

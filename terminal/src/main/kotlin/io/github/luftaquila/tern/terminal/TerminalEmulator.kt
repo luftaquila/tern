@@ -65,6 +65,12 @@ class TerminalEmulator(
     private var curCol = 0
     private var aboutToWrap = false
     private var style = TextStyle.DEFAULT
+
+    /** Target of the hyperlink (OSC 8) that printed cells get, or null. */
+    private var hyperlink: String? = null
+
+    /** The last target, kept so that the pieces of one link share one string. */
+    private var lastHyperlink: String? = null
     private var topMargin = 0
     private var bottomMargin = mRows - 1
 
@@ -1062,6 +1068,11 @@ class TerminalEmulator(
         clearWideOverlap(row, curCol, w)
         row.setCell(curCol, cp, style)
         if (w == 2) row.setCell(curCol + 1, TerminalRow.WIDE_SPACER, style)
+        val link = hyperlink
+        if (link != null) {
+            row.setLink(curCol, link)
+            if (w == 2) row.setLink(curCol + 1, link)
+        }
         val next = curCol + w
         if (next >= mColumns) {
             curCol = mColumns - 1
@@ -1530,6 +1541,7 @@ class TerminalEmulator(
         glSet = 0
         singleShift = -1
         style = TextStyle.DEFAULT
+        hyperlink = null
         aboutToWrap = false
         val s = if (screen === mainBuffer) savedMain else savedAlt
         s.valid = false
@@ -1554,6 +1566,7 @@ class TerminalEmulator(
         curCol = 0
         aboutToWrap = false
         style = TextStyle.DEFAULT
+        hyperlink = null
         topMargin = 0
         bottomMargin = mRows - 1
         autoWrap = true
@@ -1766,6 +1779,7 @@ class TerminalEmulator(
             0, 2 -> setTitle(pt)
             4 -> oscPalette(pt, term)
             7 -> oscWorkingDirectory(pt)
+            8 -> oscHyperlink(pt)
             10, 11, 12 -> oscDynamicColors(ps, pt, term)
             52 -> oscClipboard(pt)
             1337 -> oscITerm2(pt, term)
@@ -1782,6 +1796,21 @@ class TerminalEmulator(
                 hasCursorColorOverride = false
                 listener?.onColorsChanged()
             }
+        }
+    }
+
+    /**
+     * OSC 8 ; params ; target. An empty target ends the link, and so does one that is not a web
+     * address or is longer than [MAX_HYPERLINK_LENGTH]: the text after it is plain text.
+     */
+    private fun oscHyperlink(pt: String) {
+        val semi = pt.indexOf(';')
+        if (semi < 0) return
+        val target = pt.substring(semi + 1)
+        hyperlink = when {
+            target.length > MAX_HYPERLINK_LENGTH || !TerminalLinks.isWebAddress(target) -> null
+            target == lastHyperlink -> lastHyperlink
+            else -> target.also { lastHyperlink = it }
         }
     }
 
@@ -2330,6 +2359,7 @@ class TerminalEmulator(
         private const val DEFAULT_CELL_PX_H = 20
         private const val MAX_DCS_LENGTH = 4096
         private const val MAX_TITLE_LENGTH = 1024
+        private const val MAX_HYPERLINK_LENGTH = 2083
         private const val MAX_TITLE_STACK = 10
         private const val REPLACEMENT = 0xFFFD
         private const val ST_C1 = 0x9C

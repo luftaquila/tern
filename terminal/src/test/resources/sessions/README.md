@@ -6,3 +6,4 @@ Real terminal sessions replayed by `RealSessionTest`.
 - `<name>.meta`: `cursor_y cursor_x width height alternate_on`
 - The test replays the raw bytes into `TerminalEmulator` and expects tmux's screen text, cursor position and alternate-screen state
 - `tmuxsplit`: tmux itself with two panes side by side, each printing long addresses, recorded as the program in the pane of another tmux server; `LinkTest` reads its links
+- `tmuxlinks`: the same two panes printing hyperlinks (OSC 8), the recorded tmux with the `hyperlinks` terminal feature for its terminal; `LinkTest` reads its links

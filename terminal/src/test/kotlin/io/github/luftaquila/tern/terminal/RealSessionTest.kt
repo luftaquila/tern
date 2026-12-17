@@ -64,4 +64,7 @@ class RealSessionTest {
 
     @Test
     fun tmuxWithTwoPanes() = replayAllChunkings("tmuxsplit")
+
+    @Test
+    fun tmuxWithHyperlinks() = replayAllChunkings("tmuxlinks")
 }

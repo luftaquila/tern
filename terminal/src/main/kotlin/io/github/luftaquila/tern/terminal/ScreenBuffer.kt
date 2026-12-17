@@ -248,9 +248,12 @@ internal class ScreenBuffer(columns: Int, rows: Int, val historyCapacity: Int) {
                         val dst = row.combining ?: arrayOfNulls<String>(newColumns).also { row.combining = it }
                         dst[col] = comb
                     }
+                    val link = src.links?.get(c)
+                    if (link != null) row.setLink(col, link)
                     if (w == 2) {
                         row.text[col + 1] = TerminalRow.WIDE_SPACER
                         row.styles[col + 1] = src.styles[c + 1]
+                        if (link != null) row.setLink(col + 1, link)
                     }
                     col += w
                     off += w

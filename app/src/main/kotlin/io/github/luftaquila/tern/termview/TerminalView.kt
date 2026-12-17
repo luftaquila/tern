@@ -1323,8 +1323,9 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
             // A tap on a link shows what to do with it, and nothing else: no click for the
             // program, no keyboard. A tap while those actions show only closes them.
             val shown = shownLink
+            val onAddress = e.y >= linkAddressTop && e.y < linkAddressBottom
             dismissLink()
-            val link = linkAt(e.x, e.y)
+            val link = if (onAddress) null else linkAt(e.x, e.y)
             if (link != null && (shown == null || link.link.url != shown.link.url || link.line != shown.line)) {
                 showLinkActions(link)
                 return true
@@ -1620,7 +1621,8 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
 
     /**
      * The address the selection opens: the selected text when it is an address and nothing else,
-     * or else the link at the start of the selection or the first one that begins inside it.
+     * or else the link at the start of the selection or the first one that begins inside it. Only
+     * a link whose address is on the screen: nothing shows the target of other hyperlinks here.
      */
     private fun selectionLink(): String? {
         val be = backend ?: return null
@@ -1632,7 +1634,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
             if (endRow < startRow) return@synchronized null
             val exact = if (endRow - startRow < EXACT_LINK_ROWS) TerminalLinks.addressOf(selectedText()) else null
             val startCol = if (s[0] - em.scrolledLines == startRow.toLong()) s[1].toInt() else 0
-            exact ?: TerminalLinks.firstLinkIn(em, startRow, startCol, endRow, s[3].toInt() + 1)?.url
+            exact ?: TerminalLinks.firstLinkIn(em, startRow, startCol, endRow, s[3].toInt() + 1, written = true)?.url
         }
     }
 
@@ -1700,8 +1702,11 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
 
     // ---- links ------------------------------------------------------------------------
 
-    /** A link with the absolute line ([TerminalEmulator.scrolledLines]) its rows count from. */
-    private class ShownLink(val link: TerminalLink, val base: Long) {
+    /**
+     * A link with the absolute line ([TerminalEmulator.scrolledLines]) its rows count from.
+     * [showAddress]: its cells show other text than the address, which is drawn while it is shown.
+     */
+    private class ShownLink(val link: TerminalLink, val base: Long, val showAddress: Boolean) {
         /** The absolute line of its first row. */
         val line: Long get() = base + link.spans.first().row
     }
@@ -1714,6 +1719,10 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
     /** The first screen row of [shownLink] when its actions were last placed. */
     private var linkActionsRow = 0
 
+    /** Top and bottom of the address drawn for [shownLink], equal when none is drawn. */
+    private var linkAddressTop = 0f
+    private var linkAddressBottom = 0f
+
     private fun linkAt(x: Float, y: Float): ShownLink? {
         val be = backend ?: return null
         // A touch in the padding around the text is not on a cell.
@@ -1722,13 +1731,16 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         if (col !in 0 until columns || screenRow !in 0 until rows) return null
         return synchronized(be.lock) {
             val em = be.emulator
-            TerminalLinks.linkAt(em, screenRow - scrollOffset, col)?.let { ShownLink(it, em.scrolledLines) }
+            TerminalLinks.linkAt(em, screenRow - scrollOffset, col)?.let {
+                ShownLink(it, em.scrolledLines, it.isHyperlink && !TerminalLinks.showsAddress(em, it))
+            }
         }
     }
 
     private fun dismissLink() {
         if (shownLink == null) return
         shownLink = null
+        linkAddressBottom = linkAddressTop
         linkActionMode?.finish()
         invalidate()
     }
@@ -1744,6 +1756,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
             linkActionsRow = first
             post { linkActionMode?.invalidateContentRect() }
         }
+        linkAddressBottom = linkAddressTop
         // Not when a program has drawn something else there since.
         if (!TerminalLinks.isShown(em, shown.link, (shown.base - em.scrolledLines).toInt())) return
         fillPaint.color = em.colorScheme.selection
@@ -1752,6 +1765,35 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
             if (screenRow < 0 || screenRow >= rows) continue
             val top = cellY(screenRow.toInt())
             canvas.drawRect(cellX(span.startCol), top, cellX(min(span.endCol, columns)), top + cellHeight, fillPaint)
+        }
+        if (shown.showAddress) drawLinkAddress(canvas, em, shown)
+    }
+
+    /**
+     * The address of [shown] in the default colors swapped, on the last rows of the view, or on
+     * the first ones when the link reaches down there. One longer than [LINK_ADDRESS_ROWS] rows is
+     * cut at its end.
+     */
+    private fun drawLinkAddress(canvas: Canvas, em: TerminalEmulator, shown: ShownLink) {
+        val url = shown.link.url
+        val count = min((url.length + columns - 1) / columns, min(LINK_ADDRESS_ROWS, rows - 1))
+        if (count < 1) return
+        val atTop = screenRowOf(shown, shown.link.spans.last().row, em) >= rows - count
+        val first = if (atTop) 0 else rows - count
+        linkAddressTop = if (atTop) 0f else cellY(first)
+        linkAddressBottom = if (atTop) cellY(count) else height.toFloat()
+        em.resolveColors(TextStyle.DEFAULT, colors)
+        val background = colors[1]
+        fillPaint.color = colors[0]
+        canvas.drawRect(0f, linkAddressTop, width.toFloat(), linkAddressBottom, fillPaint)
+        applyTextStyle(background, 0)
+        for (i in 0 until count) {
+            val y = cellY(first + i) + baseline
+            val from = i * columns
+            val cut = i == count - 1 && url.length > from + columns
+            val to = if (cut) from + columns - 1 else min(url.length, from + columns)
+            canvas.drawText(url, from, to, cellX(0), y, textPaint)
+            if (cut) drawCellText(canvas, "\u2026", cellX(columns - 1), cellWidth, y, paintFor(glyphSource(0x2026), null))
         }
     }
 
@@ -1977,6 +2019,9 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
 
         /** The most rows of a selection that is read as one address. */
         private const val EXACT_LINK_ROWS = 64
+
+        /** Rows the address of a link is drawn on at most. */
+        private const val LINK_ADDRESS_ROWS = 4
         const val MIN_FONT_SP = AppSettings.MIN_FONT_SP
         const val MAX_FONT_SP = AppSettings.MAX_FONT_SP
 

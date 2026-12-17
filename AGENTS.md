@@ -75,13 +75,17 @@
 - `NerdFontCoverage.kt` regenerated with the icon font
 
 ## Links
-- Links found in screen text by `TerminalLinks`: `http://` and `https://` followed by ASCII address characters; no OSC 8 hyperlinks
+- Links found by `TerminalLinks`: the hyperlink of a cell (OSC 8, `TerminalRow.getHyperlink`), else an address in screen text: `http://` or `https://` followed by ASCII address characters
+- Hyperlink targets kept only when `TerminalLinks.isWebAddress`; text after any other target (`file:`, `mailto:`) is plain text
+  - Cells of a hyperlink: those with its target in the touched row and in the rows directly above and below that hold it
 - A tap on a link shows its actions (`TerminalView.showLinkActions`) instead of sending a mouse click and showing the keyboard
   - A link opened or copied only from those actions, never by the tap itself
 - Action that opens a link: the one Android's text classifier offers for the address (`LinkAssist`: its name, icon and intent), else the app's own `ACTION_VIEW` item
   - The classifier given the link's address only, never other screen text
+  - Target of a hyperlink whose cells show other text drawn while the actions show (`TerminalView.drawLinkAddress`)
 - Selection actions with the link of the selection (`TerminalView.selectionLink`): the selected text when it is one address (`TerminalLinks.addressOf`), else the first link in it
-- A link over several rows: rows wrapped by the terminal (`TerminalRow.isWrapped`), or a row whose text reaches the right edge of its region followed by a row that starts with address characters
+  - A hyperlink only when its cells show its target (`TerminalLinks.showsAddress`)
+- An address in screen text over several rows: rows wrapped by the terminal (`TerminalRow.isWrapped`), or a row whose text reaches the right edge of its region followed by a row that starts with address characters
   - Region: the cells between two vertical lines or screen edges; a vertical line is box drawing, a block element or `|` with such a character directly above or below
   - A following row that is indented joined only for a word longer than a row
   - A following row that starts with `http://` or `https://` never joined

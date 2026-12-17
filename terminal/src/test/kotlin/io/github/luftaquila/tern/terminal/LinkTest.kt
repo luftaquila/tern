@@ -20,6 +20,9 @@ class LinkTest {
     /** Rows as a program that lays out its own text prints them. */
     private fun TestTerm.rows(vararg rows: String): TestTerm = feed(rows.joinToString("\r\n"))
 
+    /** [text] that links to [target], as a program writes a hyperlink (OSC 8). */
+    private fun link(target: String, text: String): String = "${OSC}8;;$target$ST$text${OSC}8;;$ST"
+
     @Test
     fun addressOnOneRow() {
         val t = TestTerm(cols = 60).feed("see https://example.com/a?b=c#d here")
@@ -332,5 +335,201 @@ class LinkTest {
         // The program writes over it.
         t.feed("${CSI}1;1H${CSI}2Kgone")
         assertFalse(TerminalLinks.isShown(t.emu, link, rowShift = -1))
+    }
+
+    @Test
+    fun hyperlink() {
+        val target = "https://github.com/example/project/pull/42"
+        val t = TestTerm(cols = 60).feed("Opened ${link(target, "pull request #42")} for review.")
+        assertEquals("Opened pull request #42 for review.", t.line(0))
+        for (col in 7 until 23) assertEquals(target, t.url(0, col), "col $col")
+        assertEquals(listOf(Triple(0, 7, 23)), t.spans(0, 12))
+        assertNull(t.url(0, 6))
+        assertNull(t.url(0, 23))
+        assertNull(t.url(0, 25))
+        val link = TerminalLinks.linkAt(t.emu, 0, 12)!!
+        assertTrue(link.isHyperlink)
+        assertFalse(TerminalLinks.showsAddress(t.emu, link))
+        assertFalse(TerminalLinks.linkAt(TestTerm(cols = 60).feed(target).emu, 0, 12)!!.isHyperlink)
+    }
+
+    @Test
+    fun hyperlinkWithParametersEndedByBel() {
+        val t = TestTerm(cols = 60).feed("${OSC}8;id=a1:foo=bar;https://example.com/a;b=c\u0007one${OSC}8;;\u0007 two")
+        assertEquals("https://example.com/a;b=c", t.url(0, 1))
+        assertNull(t.url(0, 4))
+    }
+
+    @Test
+    fun hyperlinkWithTheTextOfAnotherAddress() {
+        // The target is opened, not the address the text spells.
+        val t = TestTerm(cols = 60).feed("at " + link("https://example.org/real", "https://example.com/shown"))
+        assertEquals("https://example.org/real", t.url(0, 10))
+        assertFalse(TerminalLinks.showsAddress(t.emu, TerminalLinks.linkAt(t.emu, 0, 10)!!))
+    }
+
+    @Test
+    fun hyperlinksNextToEachOther() {
+        val t = TestTerm(cols = 60).feed(
+            "${OSC}8;;https://example.com/a${ST}one${OSC}8;;https://example.com/b${ST}two${OSC}8;;file:///x${ST}three${OSC}8;;$ST",
+        )
+        assertEquals("https://example.com/a", t.url(0, 2))
+        assertEquals(listOf(Triple(0, 0, 3)), t.spans(0, 2))
+        assertEquals("https://example.com/b", t.url(0, 3))
+        assertEquals(listOf(Triple(0, 3, 6)), t.spans(0, 3))
+        assertNull(t.url(0, 7))
+    }
+
+    @Test
+    fun hyperlinkToSomethingElseThanAWebAddress() {
+        val t = TestTerm(cols = 70, rows = 4).rows(
+            link("file:///home/user/notes.txt", "notes.txt") + " " + link("mailto:someone@example.com", "mail"),
+            link("https://", "empty") + " " + link("https://example.com/a b", "blank") + " " +
+                link("javascript:alert(1)", "https://example.com/shown"),
+        )
+        for (col in 0 until 20) assertNull(t.url(0, col), "row 0 col $col")
+        assertNull(t.url(1, 2))
+        assertNull(t.url(1, 8))
+        // Such text is plain text, and an address written in it is found like any other.
+        assertEquals("https://example.com/shown", t.url(1, 15))
+        assertFalse(TerminalLinks.linkAt(t.emu, 1, 15)!!.isHyperlink)
+    }
+
+    @Test
+    fun hyperlinkOnWideCharacters() {
+        val t = TestTerm(cols = 20).feed(link("https://example.com/ko", "한글 문서") + " 참고")
+        for (col in 0..8) assertEquals("https://example.com/ko", t.url(0, col), "col $col")
+        assertEquals(listOf(Triple(0, 0, 9)), t.spans(0, 3))
+        assertNull(t.url(0, 9))
+        assertNull(t.url(0, 11))
+    }
+
+    @Test
+    fun hyperlinkOverTwoRowsWithARightMargin() {
+        // The text alone does not tell that the address goes on in the second row.
+        val target = "https://example.com/a/very/long/path/that/keeps/going/and/going"
+        val t = TestTerm(cols = 60, rows = 4).rows(
+            "  See " + link(target, "https://example.com/a/very/long/path/that/keeps/g"),
+            "  " + link(target, "oing/and/going") + " for details.",
+        )
+        assertEquals(target, t.url(0, 20))
+        assertEquals(target, t.url(1, 4))
+        assertEquals(listOf(Triple(0, 6, 55), Triple(1, 2, 16)), t.spans(1, 4))
+        assertTrue(TerminalLinks.showsAddress(t.emu, TerminalLinks.linkAt(t.emu, 1, 4)!!))
+        assertNull(t.url(0, 3))
+        assertNull(t.url(1, 18))
+    }
+
+    @Test
+    fun hyperlinkOfClaudeCode() {
+        // An address wrapped by Claude Code: every row is a link to the whole address.
+        val target = "https://example.com/bare/abcdefghijklmnopqrstuvwxyz/0123456789/abcdefghijklmnopqrstuvwxyz/end"
+        val t = TestTerm(cols = 60, rows = 4).feed(
+            "\r${CSI}2C${OSC}8;id=191tb19;$target\u0007https://example.com/bare/abcdefghijklmnopqrstuvwxyz/012345${OSC}8;;\u0007" +
+                "\r${CSI}2C${CSI}1B${OSC}8;id=191tb19;$target\u00076789/abcdefghijklmnopqrstuvwxyz/end${CSI}39G${OSC}8;;\u0007here",
+        )
+        assertEquals("  6789/abcdefghijklmnopqrstuvwxyz/end here", t.line(1))
+        assertEquals(target, t.url(0, 10))
+        assertEquals(target, t.url(1, 5))
+        assertEquals(listOf(Triple(0, 2, 60), Triple(1, 2, 37)), t.spans(0, 10))
+        assertNull(t.url(1, 39))
+    }
+
+    @Test
+    fun hyperlinksInPanesOfTmux() {
+        val raw = javaClass.getResourceAsStream("/sessions/tmuxlinks.raw")!!.use { it.readBytes() }
+        val t = TestTerm(cols = 80, rows = 24).feedBytes(raw)
+        assertEquals("Opened pull request #42 for review.     │l emulators first.", t.line(1))
+        assertEquals("og?step=12                              │", t.line(4))
+
+        val pull = "https://github.com/example/project/pull/42"
+        assertEquals(pull, t.url(1, 10))
+        assertEquals(listOf(Triple(1, 7, 23)), t.spans(1, 10))
+        assertEquals(pull, TerminalLinks.firstLinkIn(t.emu, 1, 0, 1, 40)?.url)
+        // The first link in the left pane that is written out as its address.
+        assertNull(TerminalLinks.firstLinkIn(t.emu, 1, 0, 1, 40, written = true))
+        assertEquals(
+            "https://ci.example.com/builds/2026/12/17/links-in-terminal/job/unit-tests/log?step=12",
+            TerminalLinks.firstLinkIn(t.emu, 1, 0, 2, 40, written = true)?.url,
+        )
+        assertNull(t.url(1, 2))
+        assertNull(t.url(1, 25))
+
+        // Written as its own address over three rows of the left pane.
+        val log = "https://ci.example.com/builds/2026/12/17/links-in-terminal/job/unit-tests/log?step=12"
+        assertEquals(log, t.url(2, 10))
+        assertEquals(log, t.url(3, 10))
+        assertEquals(log, t.url(4, 3))
+        assertEquals(listOf(Triple(2, 5, 40), Triple(3, 0, 40), Triple(4, 0, 10)), t.spans(3, 10))
+        assertTrue(TerminalLinks.showsAddress(t.emu, TerminalLinks.linkAt(t.emu, 3, 10)!!))
+        assertNull(t.url(5, 1))
+
+        val guide = "https://example.com/docs/terminal/hyperlinks"
+        assertEquals(guide, t.url(0, 60))
+        assertEquals(guide, t.url(1, 45))
+        assertEquals(listOf(Triple(0, 50, 80), Triple(1, 41, 52)), t.spans(1, 45))
+        assertNull(t.url(0, 45))
+        assertNull(t.url(1, 55))
+
+        // A link to a file is none; the address next to it is plain text.
+        assertNull(t.url(2, 43))
+        assertEquals("https://example.org/plain", t.url(2, 60))
+    }
+
+    @Test
+    fun hyperlinkWrittenOverErasedAndMoved() {
+        val t = TestTerm(cols = 40).feed(link("https://example.com/a", "one two three"))
+        // Plain text over the middle word, then the last word erased.
+        t.feed("${CSI}1;5Hxxx${CSI}1;9H${CSI}K")
+        assertEquals("one xxx", t.line(0))
+        assertEquals("https://example.com/a", t.url(0, 1))
+        assertEquals(listOf(Triple(0, 0, 4), Triple(0, 7, 8)), t.spans(0, 1))
+        assertNull(t.url(0, 5))
+        assertNull(t.url(0, 9))
+        // Two blanks inserted in front.
+        t.feed("${CSI}1;1H${CSI}2@")
+        assertEquals("  one xxx", t.line(0))
+        assertEquals(listOf(Triple(0, 2, 6), Triple(0, 9, 10)), t.spans(0, 3))
+        assertNull(t.url(0, 1))
+    }
+
+    @Test
+    fun hyperlinkInTheScrollbackAndAfterAResize() {
+        val target = "https://example.com/a"
+        val t = TestTerm(cols = 20, rows = 3).feed("see " + link(target, "the long text of a link that wraps") + " ok\r\n\r\n\r\n")
+        assertEquals(listOf("see the long text of", " a link that wraps o", "k"), t.history())
+        assertEquals(target, t.url(-3, 10))
+        assertEquals(listOf(Triple(-3, 4, 20), Triple(-2, 0, 18)), t.spans(-2, 5))
+        assertNull(t.url(-2, 18))
+
+        t.emu.resize(30, 3)
+        val first = (-t.emu.historySize until t.emu.rows).first { t.line(it).startsWith("see the") }
+        assertEquals("see the long text of a link th", t.line(first))
+        assertEquals("at wraps ok", t.line(first + 1))
+        assertEquals(listOf(Triple(first, 4, 30), Triple(first + 1, 0, 8)), t.spans(first, 10))
+        assertNull(t.url(first + 1, 9))
+    }
+
+    @Test
+    fun hyperlinkStillOnTheScreen() {
+        val t = TestTerm(cols = 20, rows = 4).feed("go " + link("https://example.com/a", "there") + " ok")
+        val link = TerminalLinks.linkAt(t.emu, 0, 4)!!
+        assertTrue(TerminalLinks.isShown(t.emu, link))
+        assertFalse(TerminalLinks.isShown(t.emu, link, rowShift = 1))
+        // The same text written again, now without a link.
+        t.feed("${CSI}1;4Hthere")
+        assertEquals("go there ok", t.line(0))
+        assertFalse(TerminalLinks.isShown(t.emu, link))
+    }
+
+    @Test
+    fun hyperlinkLeftOpen() {
+        val t = TestTerm(cols = 30, rows = 4).feed("${OSC}8;;https://example.com/a${ST}one\r\ntwo")
+        assertEquals("https://example.com/a", t.url(1, 1))
+        assertEquals(listOf(Triple(0, 0, 3), Triple(1, 0, 3)), t.spans(1, 1))
+        // A reset of the terminal ends it.
+        t.feed("${ESC}cthree")
+        assertEquals("three", t.line(0))
+        assertNull(t.url(0, 1))
     }
 }

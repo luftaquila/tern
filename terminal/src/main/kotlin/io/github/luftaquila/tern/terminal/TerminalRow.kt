@@ -14,6 +14,7 @@ package io.github.luftaquila.tern.terminal
  *  - [getCombining] returns zero-width code points (combining marks, Hangul conjoining
  *    medial/final jamo, ZWJ sequences, variation selectors) attached to the cell's base
  *    character, or null.
+ *  - [getHyperlink] returns the web address a cell links to (OSC 8), or null.
  *  - Columns >= [columns] must not be accessed by callers.
  */
 class TerminalRow internal constructor(columns: Int) {
@@ -30,11 +31,16 @@ class TerminalRow internal constructor(columns: Int) {
     /** Lazily allocated; index = column. */
     internal var combining: Array<String?>? = null
 
+    /** Lazily allocated; index = column. Both halves of a double-width character hold the link. */
+    internal var links: Array<String?>? = null
+
     fun getCodePoint(column: Int): Int = text[column]
 
     fun getCombining(column: Int): String? = combining?.get(column)
 
     fun getStyle(column: Int): Long = styles[column]
+
+    fun getHyperlink(column: Int): String? = links?.get(column)
 
     /** True when the cell at [column] starts a double-width character. */
     fun isWide(column: Int): Boolean =
@@ -46,6 +52,7 @@ class TerminalRow internal constructor(columns: Int) {
         text.fill(0)
         styles.fill(style)
         combining = null
+        links = null
         isWrapped = false
     }
 
@@ -56,6 +63,7 @@ class TerminalRow internal constructor(columns: Int) {
         styles.fill(style, from, to)
         val c = combining
         if (c != null) c.fill(null, from, to)
+        links?.fill(null, from, to)
     }
 
     internal fun setCell(column: Int, codePoint: Int, style: Long) {
@@ -63,6 +71,17 @@ class TerminalRow internal constructor(columns: Int) {
         styles[column] = style
         val c = combining
         if (c != null) c[column] = null
+        val l = links
+        if (l != null) l[column] = null
+    }
+
+    internal fun setLink(column: Int, link: String) {
+        var l = links
+        if (l == null) {
+            l = arrayOfNulls(columns)
+            links = l
+        }
+        l[column] = link
     }
 
     internal fun appendCombining(column: Int, codePoint: Int) {
@@ -93,6 +112,17 @@ class TerminalRow internal constructor(columns: Int) {
             }
             System.arraycopy(sc, from, c, dest, len)
         }
+        val sl = src.links
+        if (sl == null) {
+            links?.fill(null, dest, dest + len)
+        } else {
+            var l = links
+            if (l == null) {
+                l = arrayOfNulls(columns)
+                links = l
+            }
+            System.arraycopy(sl, from, l, dest, len)
+        }
     }
 
     /** Resize in place (truncating or padding with blank cells of [style]). */
@@ -111,6 +141,12 @@ class TerminalRow internal constructor(columns: Int) {
             val nc = arrayOfNulls<String>(newColumns)
             System.arraycopy(c, 0, nc, 0, n)
             combining = nc
+        }
+        val l = links
+        if (l != null) {
+            val nl = arrayOfNulls<String>(newColumns)
+            System.arraycopy(l, 0, nl, 0, n)
+            links = nl
         }
         text = t
         styles = s
