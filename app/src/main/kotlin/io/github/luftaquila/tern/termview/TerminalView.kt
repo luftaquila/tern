@@ -13,15 +13,18 @@ import android.util.LruCache
 import android.graphics.BitmapFactory
 import android.graphics.Bitmap
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.text.TextRunShaper
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.text.InputType
@@ -43,6 +46,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.OverScroller
+import android.widget.Toast
 import androidx.core.view.WindowInsetsCompat
 import io.github.luftaquila.tern.input.HangulKeymap
 import io.github.luftaquila.tern.input.ImeTextProcessor
@@ -55,6 +59,8 @@ import io.github.luftaquila.tern.terminal.MouseTrackingMode
 import io.github.luftaquila.tern.terminal.CursorShape
 import io.github.luftaquila.tern.terminal.TerminalEmulator
 import io.github.luftaquila.tern.terminal.TerminalKey
+import io.github.luftaquila.tern.terminal.TerminalLink
+import io.github.luftaquila.tern.terminal.TerminalLinks
 import io.github.luftaquila.tern.terminal.TerminalRow
 import io.github.luftaquila.tern.terminal.TextStyle
 import io.github.luftaquila.tern.terminal.WcWidth
@@ -108,6 +114,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
             scrollOffset = 0
             clearPredictedEcho()
             clearSelection()
+            dismissLink()
             lastColumns = -1
             lastRows = -1
             lastPixelWidth = -1
@@ -229,7 +236,10 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         }
 
         override fun onPreeditChanged(preedit: String) {
-            if (preedit.isNotEmpty()) scrollToBottom()
+            if (preedit.isNotEmpty()) {
+                scrollToBottom()
+                dismissLink()
+            }
             lastInputTime = SystemClock.uptimeMillis() // keep the cursor from blinking while composing
             invalidate()
         }
@@ -329,6 +339,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         if (columns != lastColumns || rows != lastRows || pixelWidth != lastPixelWidth || pixelHeight != lastPixelHeight) {
             if (columns != lastColumns) {
                 clearSelection()
+                dismissLink()
                 clearPredictedEcho()
             }
             lastColumns = columns
@@ -375,6 +386,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
                 drawRow(canvas, em, em.getRow(row), screenRow, cols, defaultBg)
             }
             drawSelection(canvas, em)
+            drawLink(canvas, em)
             reconcileEcho(em)
             val preedit = imeProcessor.preedit
             val echo = pendingEcho.toString()
@@ -964,6 +976,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         flushSizeReport()
         removeCallbacks(blinkRunnable)
         actionMode?.finish()
+        dismissLink()
         super.onDetachedFromWindow()
     }
 
@@ -1067,6 +1080,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         cursorVisiblePhase = true
         scrollToBottom()
         if (hasSelection()) clearSelection()
+        dismissLink()
         onUserInput?.invoke()
     }
 
@@ -1306,6 +1320,16 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
                 clearSelection()
                 return true
             }
+            // A tap on a link shows what to do with it, and nothing else: no click for the
+            // program, no keyboard. A tap while those actions show only closes them.
+            val shown = shownLink
+            dismissLink()
+            val link = linkAt(e.x, e.y)
+            if (link != null && (shown == null || link.link.url != shown.link.url || link.line != shown.line)) {
+                showLinkActions(link)
+                return true
+            }
+            if (shown != null) return true
             sendMouseClick(e)
             showKeyboard()
             return true
@@ -1363,6 +1387,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         val lines = (scrollRemainder / cellHeight).toInt()
         if (lines == 0) return
         scrollRemainder -= lines * cellHeight
+        dismissLink()
         val em = be.emulator
         val seq: ByteArray? = synchronized(be.lock) {
             when {
@@ -1480,6 +1505,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
             selStartLine = line; selStartCol = start
             selEndLine = line; selEndCol = end
         }
+        dismissLink()
         selecting = true
         dragAnchor = ANCHOR_END
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -1592,20 +1618,53 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         clearSelection()
     }
 
+    /**
+     * The address the selection opens: the selected text when it is an address and nothing else,
+     * or else the link at the start of the selection or the first one that begins inside it.
+     */
+    private fun selectionLink(): String? {
+        val be = backend ?: return null
+        return synchronized(be.lock) {
+            val em = be.emulator
+            val s = orderedSelection()
+            val startRow = (s[0] - em.scrolledLines).coerceAtLeast(-em.historySize.toLong()).toInt()
+            val endRow = (s[2] - em.scrolledLines).coerceAtMost(em.rows - 1L).toInt()
+            if (endRow < startRow) return@synchronized null
+            val exact = if (endRow - startRow < EXACT_LINK_ROWS) TerminalLinks.addressOf(selectedText()) else null
+            val startCol = if (s[0] - em.scrolledLines == startRow.toLong()) s[1].toInt() else 0
+            exact ?: TerminalLinks.firstLinkIn(em, startRow, startCol, endRow, s[3].toInt() + 1)?.url
+        }
+    }
+
     private fun showSelectionActions() {
-        actionMode?.let { it.invalidateContentRect(); return }
+        // invalidate() asks onPrepareActionMode again: the selection may hold another link now.
+        actionMode?.let { it.invalidate(); return }
         actionMode = startActionMode(object : ActionMode.Callback2() {
+            private var link: String? = null
+
             override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
-                menu.add(Menu.NONE, MENU_COPY, 0, android.R.string.copy)
-                menu.add(Menu.NONE, MENU_PASTE, 1, android.R.string.paste)
-                menu.add(Menu.NONE, MENU_SELECT_ALL, 2, android.R.string.selectAll)
+                menu.add(Menu.NONE, MENU_COPY, 1, android.R.string.copy)
+                menu.add(Menu.NONE, MENU_PASTE, 2, android.R.string.paste)
+                menu.add(Menu.NONE, MENU_SELECT_ALL, 3, android.R.string.selectAll)
                 return true
             }
 
-            override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean = false
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
+                val url = if (selecting) selectionLink() else null
+                link = url
+                // The answer about a new address comes back through here.
+                if (url != null) linkAssist.request(url) { actionMode?.invalidate() }
+                setOpenItem(menu, url)
+                return true
+            }
 
             override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
                 when (item.itemId) {
+                    android.R.id.textAssist -> {
+                        val url = link
+                        clearSelection()
+                        if (url != null) openLink(url)
+                    }
                     MENU_COPY -> copySelection()
                     MENU_PASTE -> {
                         clearSelection()
@@ -1637,6 +1696,166 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
                 outRect.set(tmpRect.left.toInt(), tmpRect.top.toInt(), tmpRect.right.toInt(), tmpRect.bottom.toInt())
             }
         }, ActionMode.TYPE_FLOATING)
+    }
+
+    // ---- links ------------------------------------------------------------------------
+
+    /** A link with the absolute line ([TerminalEmulator.scrolledLines]) its rows count from. */
+    private class ShownLink(val link: TerminalLink, val base: Long) {
+        /** The absolute line of its first row. */
+        val line: Long get() = base + link.spans.first().row
+    }
+
+    /** The link whose actions are showing. */
+    private var shownLink: ShownLink? = null
+    private var linkActionMode: ActionMode? = null
+    private val linkAssist = LinkAssist(context)
+
+    /** The first screen row of [shownLink] when its actions were last placed. */
+    private var linkActionsRow = 0
+
+    private fun linkAt(x: Float, y: Float): ShownLink? {
+        val be = backend ?: return null
+        // A touch in the padding around the text is not on a cell.
+        val col = floor((x - padX) / cellWidth).toInt()
+        val screenRow = floor((y - padY) / cellHeight).toInt()
+        if (col !in 0 until columns || screenRow !in 0 until rows) return null
+        return synchronized(be.lock) {
+            val em = be.emulator
+            TerminalLinks.linkAt(em, screenRow - scrollOffset, col)?.let { ShownLink(it, em.scrolledLines) }
+        }
+    }
+
+    private fun dismissLink() {
+        if (shownLink == null) return
+        shownLink = null
+        linkActionMode?.finish()
+        invalidate()
+    }
+
+    /** The screen row of a row of [shown], which output may have scrolled since. */
+    private fun screenRowOf(shown: ShownLink, row: Int, em: TerminalEmulator): Long =
+        shown.base + row - em.scrolledLines + scrollOffset
+
+    private fun drawLink(canvas: Canvas, em: TerminalEmulator) {
+        val shown = shownLink ?: return
+        val first = screenRowOf(shown, shown.link.spans.first().row, em).coerceIn(-1L, rows.toLong()).toInt()
+        if (first != linkActionsRow) {
+            linkActionsRow = first
+            post { linkActionMode?.invalidateContentRect() }
+        }
+        // Not when a program has drawn something else there since.
+        if (!TerminalLinks.isShown(em, shown.link, (shown.base - em.scrolledLines).toInt())) return
+        fillPaint.color = em.colorScheme.selection
+        for (span in shown.link.spans) {
+            val screenRow = screenRowOf(shown, span.row, em)
+            if (screenRow < 0 || screenRow >= rows) continue
+            val top = cellY(screenRow.toInt())
+            canvas.drawRect(cellX(span.startCol), top, cellX(min(span.endCol, columns)), top + cellHeight, fillPaint)
+        }
+    }
+
+    /**
+     * Marks [link] and shows its actions. They wait for the name Android's text classifier gives
+     * the one that opens the link, but no longer than [LINK_ASSIST_WAIT_MS].
+     */
+    private fun showLinkActions(link: ShownLink) {
+        shownLink = link
+        invalidate()
+        val show = Runnable { if (shownLink === link && linkActionMode == null) startLinkActions(link) }
+        val known = linkAssist.request(link.link.url) {
+            // After the wait is over the actions already show: they take the name now.
+            if (shownLink === link) linkActionMode?.invalidate() ?: show.run()
+        }
+        if (known) show.run() else postDelayed(show, LINK_ASSIST_WAIT_MS)
+    }
+
+    /**
+     * Puts the item that opens [url] first in [menu], or takes it out for null: the action
+     * Android's text classifier offers for the address ([LinkAssist]), or else the app's own.
+     */
+    private fun setOpenItem(menu: Menu, url: String?) {
+        // A new item every time: the toolbar does not notice a change made to one it shows.
+        menu.removeItem(android.R.id.textAssist)
+        if (url == null) return
+        val offer = linkAssist.offerFor(url)
+        val title = offer?.action?.title ?: context.getString(io.github.luftaquila.tern.R.string.action_open_link)
+        // Only an item with this id gets its icon drawn.
+        val item = menu.add(android.R.id.textAssist, android.R.id.textAssist, 0, title)
+        if (offer != null) {
+            item.contentDescription = offer.action.contentDescription
+            item.icon = offer.icon
+        }
+    }
+
+    private fun startLinkActions(link: ShownLink) {
+        linkActionMode = startActionMode(object : ActionMode.Callback2() {
+            override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+                menu.add(Menu.NONE, MENU_COPY, 1, android.R.string.copyUrl)
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
+                setOpenItem(menu, link.link.url)
+                return true
+            }
+
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+                val url = link.link.url
+                dismissLink()
+                when (item.itemId) {
+                    android.R.id.textAssist -> openLink(url)
+                    MENU_COPY -> {
+                        val cm = context.getSystemService(ClipboardManager::class.java)
+                        cm?.setPrimaryClip(ClipData.newPlainText("link", url))
+                    }
+                }
+                return true
+            }
+
+            override fun onDestroyActionMode(mode: ActionMode) {
+                if (linkActionMode === mode) linkActionMode = null
+                // Also when something else closed the actions: no link stays marked without them.
+                if (shownLink === link) {
+                    shownLink = null
+                    invalidate()
+                }
+            }
+
+            override fun onGetContentRect(mode: ActionMode, view: View, outRect: Rect) {
+                val be = backend
+                if (be == null) {
+                    outRect.set(0, 0, width, height / 3)
+                    return
+                }
+                synchronized(be.lock) {
+                    val em = be.emulator
+                    val spans = link.link.spans
+                    val top = screenRowOf(link, spans.first().row, em).coerceIn(0L, rows - 1L).toInt()
+                    val bottom = screenRowOf(link, spans.last().row, em).coerceIn(0L, rows - 1L).toInt()
+                    outRect.set(
+                        cellX(spans.minOf { it.startCol }).toInt(),
+                        cellY(top).toInt(),
+                        cellX(spans.maxOf { it.endCol }).toInt(),
+                        (cellY(bottom) + cellHeight).toInt(),
+                    )
+                }
+            }
+        }, ActionMode.TYPE_FLOATING)
+        if (linkActionMode == null) dismissLink()
+    }
+
+    private fun openLink(url: String) {
+        // The item showed what the text classifier offered: that is what it starts.
+        val offer = linkAssist.offerFor(url)
+        if (offer != null && linkAssist.start(offer)) return
+        try {
+            // Apps declare the schemes they open in lower case, and Android compares them as written.
+            val uri = Uri.parse(url).normalizeScheme()
+            context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(context, io.github.luftaquila.tern.R.string.link_no_app, Toast.LENGTH_SHORT).show()
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1752,6 +1971,12 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         private const val MENU_COPY = 1
         private const val MENU_PASTE = 2
         private const val MENU_SELECT_ALL = 3
+
+        /** How long the actions of a link wait for the text classifier. */
+        private const val LINK_ASSIST_WAIT_MS = 200L
+
+        /** The most rows of a selection that is read as one address. */
+        private const val EXACT_LINK_ROWS = 64
         const val MIN_FONT_SP = AppSettings.MIN_FONT_SP
         const val MAX_FONT_SP = AppSettings.MAX_FONT_SP
 

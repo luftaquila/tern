@@ -61,4 +61,7 @@ class RealSessionTest {
 
     @Test
     fun htop() = replayAllChunkings("htop")
+
+    @Test
+    fun tmuxWithTwoPanes() = replayAllChunkings("tmuxsplit")
 }
