@@ -1440,6 +1440,9 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
     private var dragAnchor = ANCHOR_NONE
     private var actionMode: ActionMode? = null
 
+    /** [gestureDetector] got the ACTION_DOWN of the gesture in progress. */
+    private var detectorHasGesture = false
+
     private fun hasSelection() = selecting
 
     private fun clearSelection() {
@@ -1641,6 +1644,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         if (backend == null) return super.onTouchEvent(event)
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
             // Mouse: let the gesture detector handle clicks/scroll like touch.
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) detectorHasGesture = true
             gestureDetector.onTouchEvent(event)
             return true
         }
@@ -1656,6 +1660,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
                 val s = orderedSelection()
                 val startIsFirst = s[0] == selStartLine && s[1].toInt() == selStartCol
                 dragAnchor = if ((hit == DRAG_START) == startIsFirst) ANCHOR_START else ANCHOR_END
+                detectorHasGesture = false
                 actionMode?.hide(Long.MAX_VALUE)
                 return true
             }
@@ -1681,12 +1686,14 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
                     actionMode?.invalidateContentRect()
                 }
             }
-            // Keep the long-press drag flowing to the detector so it resets its state.
-            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-                gestureDetector.onTouchEvent(event)
-            }
+            // The end of a long press goes to the detector that began it, to leave its long-press
+            // state. A drag of a handle it never saw: its ACTION_UP alone would count as a tap,
+            // and a tap clears the selection.
+            val ended = event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL
+            if (ended && detectorHasGesture) gestureDetector.onTouchEvent(event)
             return true
         }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) detectorHasGesture = true
         gestureDetector.onTouchEvent(event)
         return true
     }
