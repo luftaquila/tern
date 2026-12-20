@@ -174,7 +174,7 @@ data class AppSettings(
     val fontSizeSp: Float = 13f,
     val cursorBlink: Boolean = true,
     val scrollbackLines: Int = 1000,
-    /** Touch scrolling speed relative to the default (also scales flings); see TerminalView.SCROLL_BASE. */
+    /** Content moved per pixel of finger travel in drags and flings; 1 follows the finger. */
     val scrollSpeed: Float = 1f,
     val keepScreenOn: Boolean = true,
     val vibrateOnBell: Boolean = true,

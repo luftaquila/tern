@@ -90,6 +90,10 @@
   - A following row that is indented joined only for a word longer than a row
   - A following row that starts with `http://` or `https://` never joined
 
+## Scrolling
+- Drags and flings move the content `AppSettings.scrollSpeed` times the finger's travel, counted from where a drag passes the touch slop
+- No double-tap listener on `TerminalView`'s `GestureDetector`
+
 ## Extra keys
 - Bar and editor preview from the same `ExtraKeysBarLayout`, `KeyRow` and `KeyCap`, sized by `KeyMetrics`
 - Bar keys and the snippet panel (`SnippetPanel`) on raw pointer input, never `clickable`; taps fire on release

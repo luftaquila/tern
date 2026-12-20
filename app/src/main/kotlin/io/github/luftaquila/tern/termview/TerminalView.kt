@@ -82,7 +82,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
     // ---- configuration (set by the screen) -------------------------------------------
     var backspaceSendsCtrlH = false
 
-    /** Touch scrolling speed setting (1 = default, [SCROLL_BASE]); applies to drags and flings. */
+    /** Content moved per pixel of finger travel in drags and flings (1 = follows the finger). */
     var scrollSpeed = 1f
 
     /** Sets IME_FLAG_NO_PERSONALIZED_LEARNING (Gboard: incognito, no voice typing). */
@@ -1306,10 +1306,14 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
     private var lastTouchX = 0f
     private var lastTouchY = 0f
 
+    /** The gesture in progress has moved past the touch slop. */
+    private var dragging = false
+
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean {
             scroller.forceFinished(true)
             scrollRemainder = 0f
+            dragging = false
             lastTouchX = e.x
             lastTouchY = e.y
             return true
@@ -1337,7 +1341,12 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
-            scrollByPixels(distanceY * scrollSpeed * SCROLL_BASE)
+            // The first call carries the whole slop: the content follows the finger from there on.
+            if (!dragging) {
+                dragging = true
+                return true
+            }
+            scrollByPixels(distanceY * scrollSpeed)
             return true
         }
 
@@ -1359,7 +1368,11 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
             if (scaleDetector.isInProgress) return
             startSelection(e.x, e.y)
         }
-    })
+    }).apply {
+        // A touch soon after a tap would be a double tap: no scroll, fling or tap, and a long
+        // press while it drags.
+        setOnDoubleTapListener(null)
+    }
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
@@ -1376,7 +1389,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
             val y = scroller.currY
-            scrollByPixels((y - flingLastY) * scrollSpeed * SCROLL_BASE)
+            scrollByPixels((y - flingLastY) * scrollSpeed)
             flingLastY = y
             postInvalidateOnAnimation()
         }
@@ -1406,7 +1419,11 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
                 else -> {
                     val before = scrollOffset
                     scrollOffset = (scrollOffset - lines).coerceIn(0, em.historySize)
-                    if (scrollOffset == before) scroller.forceFinished(true) // hit the top or bottom
+                    if (scrollOffset == before) {
+                        // At the top or bottom: turning back moves the content at once.
+                        scroller.forceFinished(true)
+                        scrollRemainder = 0f
+                    }
                     null
                 }
             }
@@ -2024,9 +2041,6 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         private const val LINK_ADDRESS_ROWS = 4
         const val MIN_FONT_SP = AppSettings.MIN_FONT_SP
         const val MAX_FONT_SP = AppSettings.MAX_FONT_SP
-
-        /** Content moved per pixel of finger travel at scroll speed 100 %. */
-        private const val SCROLL_BASE = 0.75f
 
         /** Font feature settings (CSS syntax) that turn programming ligatures off. */
         private const val NO_LIGATURES = "'liga' 0, 'calt' 0"
