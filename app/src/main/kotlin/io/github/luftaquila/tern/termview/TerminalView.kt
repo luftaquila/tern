@@ -225,24 +225,28 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
 
         override fun sendCursorMove(delta: Int) {
             val be = backend ?: return
+            stopGlide()
             val key = if (delta < 0) TerminalKey.LEFT else TerminalKey.RIGHT
             val seq = synchronized(be.lock) { be.emulator.encodeKey(key, 0) }
             repeat(kotlin.math.abs(delta)) { write(seq) }
         }
 
         override fun sendBackspaces(count: Int) {
+            stopGlide()
             val b = backspaceByte()
             write(ByteArray(count) { b })
         }
 
         override fun sendForwardDeletes(count: Int) {
             val be = backend ?: return
+            stopGlide()
             val seq = synchronized(be.lock) { be.emulator.encodeKey(TerminalKey.DELETE, 0) }
             repeat(count) { write(seq) }
         }
 
         override fun onPreeditChanged(preedit: String) {
             if (preedit.isNotEmpty()) {
+                stopGlide()
                 scrollToBottom()
                 dismissLink()
             }
@@ -1117,7 +1121,9 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
 
     private fun backspaceByte(): Byte = if (backspaceSendsCtrlH) 0x08 else 0x7F
 
-    private fun noteUserInput() {
+    /** [scrolling]: sent by a scroll, which goes on gliding; anything else the user sends stops it. */
+    private fun noteUserInput(scrolling: Boolean = false) {
+        if (!scrolling) stopGlide()
         lastInputTime = SystemClock.uptimeMillis()
         cursorVisiblePhase = true
         scrollToBottom()
@@ -1162,12 +1168,12 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
      * reset afterwards, so later backspaces/recompositions start from a clean slate. The IME is
      * restarted when text goes away without a key of its own ([fromIme]).
      */
-    private inline fun lineChangingInput(fromIme: Boolean = false, send: () -> Unit) {
+    private inline fun lineChangingInput(fromIme: Boolean = false, scrolling: Boolean = false, send: () -> Unit) {
         val ic = inputConnection
         val hadComposition = ic != null && commitComposition(ic)
         send()
         ic?.resetEditable(restartIme = hadComposition || !fromIme && !ic.isEmpty)
-        noteUserInput()
+        noteUserInput(scrolling)
     }
 
     /** Text from the extra-keys row or a hardware key: typed into the field like IME text. */
@@ -1447,6 +1453,12 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         }
     })
 
+    /**
+     * Ends the glide after a swipe. While it goes on, every wheel event or arrow key it sends
+     * resets the IME's text field, which would break up the syllable being typed.
+     */
+    private fun stopGlide() = scroller.forceFinished(true)
+
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
             val y = scroller.currY
@@ -1489,7 +1501,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
                 }
             }
         }
-        if (seq != null) lineChangingInput { write(seq) } else invalidate()
+        if (seq != null) lineChangingInput(scrolling = true) { write(seq) } else invalidate()
     }
 
     private fun repeatBytes(b: ByteArray, n: Int): ByteArray {

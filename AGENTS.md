@@ -100,6 +100,7 @@
 
 ## Scrolling
 - Drags and flings move the content `AppSettings.scrollSpeed` times the finger's travel, counted from where a drag passes the touch slop
+- Typing and any other input stop a fling (`TerminalView.stopGlide`); only the fling's own wheel events and arrow keys keep it going
 - No double-tap listener on `TerminalView`'s `GestureDetector`
 
 ## Extra keys

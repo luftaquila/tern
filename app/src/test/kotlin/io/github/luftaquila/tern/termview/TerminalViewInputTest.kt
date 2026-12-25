@@ -8,7 +8,9 @@ import android.app.Activity
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -25,10 +27,13 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowInputMethodManager
+import org.robolectric.shadows.ShadowLooper
+import java.util.concurrent.TimeUnit
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 /**
  * Keyboard calls against the real view and input connection, and what the remote line contains
@@ -59,16 +64,23 @@ class TerminalViewInputTest {
         }
     }
 
-    /** The remote's line editor: typed text, DEL and the left and right arrows. */
+    /** The remote's line editor: typed text, DEL and the left and right arrows. Counts mouse events. */
     private class RemoteLine : TerminalBackend {
         override val emulator = TerminalEmulator(80, 24, 100, ColorSchemes.DEFAULT) {}
         override val lock = Any()
         val text = StringBuilder()
+        var mouseEvents = 0
         private var cursor = 0
 
         override fun write(data: ByteArray) {
             var s = String(data, Charsets.UTF_8)
             while (s.isNotEmpty()) {
+                val mouse = Regex("^\u001b\\[<[0-9;]+[Mm]").find(s)
+                if (mouse != null) {
+                    mouseEvents++
+                    s = s.substring(mouse.value.length)
+                    continue
+                }
                 val arrow = Regex("^\u001b[\\[O]([CD])").find(s)
                 when {
                     arrow != null -> cursor = (cursor + if (arrow.groupValues[1] == "C") 1 else -1).coerceIn(0, text.length)
@@ -96,6 +108,9 @@ class TerminalViewInputTest {
         val updates = ArrayDeque<Pair<Int, Int>>()
         private var expected = 0
 
+        /** The syllable being composed; a restart forgets it. */
+        private var syllable = false
+
         /** Android cancels what the keyboard sends until it has read the new text. */
         private var cancelled = false
 
@@ -107,11 +122,13 @@ class TerminalViewInputTest {
             reported = listOf(0, 0, -1, -1)
             updates.clear()
             expected = 0
+            syllable = false
             cancelled = false
         }
 
         fun invalidate() {
             cancelled = true
+            syllable = false
         }
 
         fun readUpdates() {
@@ -127,6 +144,12 @@ class TerminalViewInputTest {
                 val moved = expected == old && old != new
                 if (moved || (new - old) * (expected - new) < 0) expected = new
             }
+        }
+
+        /** A key that turns the syllable into [composed], or is typed alone when there is none. */
+        fun jamo(jamo: String, composed: String) {
+            if (syllable) rewriteSyllable(composed) else commit(jamo)
+            syllable = !cancelled
         }
 
         fun commit(text: String) {
@@ -283,6 +306,59 @@ class TerminalViewInputTest {
         }
         ic.commitText("x", 1)
         assertEquals("$ axb\r", line)
+    }
+
+    @Test
+    fun typingWhileAScrollStillGlidesComposesSyllables() {
+        view.layout(0, 0, 400, 400)
+        remote.emulator.feed("\u001b[?1049h\u001b[?1000h\u001b[?1006h".toByteArray())
+        fling()
+        val dragged = remote.mouseEvents
+        glide()
+        assertTrue(remote.mouseEvents > dragged)
+        for ((jamo, composed) in listOf("ㅇ" to "ㅇ", "ㅐ" to "애", "ㅂ" to "앱")) {
+            keyboard.jamo(jamo, composed)
+            glide()
+            keyboard.readUpdates()
+        }
+        keyboard.commit(" ")
+        assertEquals("$ 앱 ", line)
+    }
+
+    @Test
+    fun typingWhileTheHistoryStillGlidesStaysAtTheBottom() {
+        view.layout(0, 0, 400, 400)
+        remote.emulator.feed((1..90).joinToString("") { "$it\r\n" }.toByteArray())
+        val bottom = screenshot()
+        fling()
+        glide()
+        assertFalse(bottom.sameAs(screenshot()))
+        keyboard.commit("a")
+        val typed = screenshot()
+        glide()
+        assertTrue(typed.sameAs(screenshot()))
+    }
+
+    /** A fast swipe down, as the touch screen reports it. */
+    private fun fling() {
+        val down = SystemClock.uptimeMillis()
+        fun touch(action: Int, y: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 200f, y, 0)
+            view.dispatchTouchEvent(event)
+            event.recycle()
+        }
+        touch(MotionEvent.ACTION_DOWN, 50f)
+        for (y in 80..320 step 40) {
+            ShadowLooper.idleMainLooper(10, TimeUnit.MILLISECONDS)
+            touch(MotionEvent.ACTION_MOVE, y.toFloat())
+        }
+        touch(MotionEvent.ACTION_UP, 320f)
+    }
+
+    /** The time between two keys, with the frames drawn in it. */
+    private fun glide() = repeat(8) {
+        ShadowLooper.idleMainLooper(16, TimeUnit.MILLISECONDS)
+        view.computeScroll()
     }
 
     /** 텍스트 on the 2-set layout, then a space. */
