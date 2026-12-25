@@ -16,6 +16,7 @@ import android.view.inputmethod.InputMethodManager
 import io.github.luftaquila.tern.input.StickyModifiers
 import io.github.luftaquila.tern.terminal.ColorSchemes
 import io.github.luftaquila.tern.terminal.TerminalEmulator
+import io.github.luftaquila.tern.terminal.TerminalKey
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -38,10 +39,24 @@ import kotlin.test.assertFalse
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class TerminalViewInputTest {
 
+    /** Like Android's: tells the keyboard about a selection only when it differs from the last one. */
     @Implements(InputMethodManager::class)
     class Imm : ShadowInputMethodManager() {
         @Implementation
         public override fun restartInput(view: View) = keyboard.connect()
+
+        @Implementation
+        @Suppress("UNUSED_PARAMETER")
+        protected fun invalidateInput(view: View) = keyboard.invalidate()
+
+        @Implementation
+        @Suppress("UNUSED_PARAMETER")
+        protected fun updateSelection(view: View, selStart: Int, selEnd: Int, composingStart: Int, composingEnd: Int) {
+            val new = listOf(selStart, selEnd, composingStart, composingEnd)
+            if (new == keyboard.reported) return
+            keyboard.updates += keyboard.reported[0] to selStart
+            keyboard.reported = new
+        }
     }
 
     /** The remote's line editor: typed text, DEL and the left and right arrows. */
@@ -70,14 +85,64 @@ class TerminalViewInputTest {
         override fun removeScreenListener(listener: () -> Unit) = Unit
     }
 
+    /**
+     * Writes Hangul in place like Gboard 18 and tracks the cursor like AOSP's LatinIME: it counts
+     * what it typed itself, and ignores a report between the last one and where it expects the
+     * cursor (RichInputConnection.isBelatedExpectedUpdate).
+     */
     private class Keyboard(private val view: View) {
         lateinit var connection: InputConnection
+        var reported = listOf(0, 0, -1, -1)
+        val updates = ArrayDeque<Pair<Int, Int>>()
+        private var expected = 0
+
+        /** Android cancels what the keyboard sends until it has read the new text. */
+        private var cancelled = false
 
         /** Android creates the new connection before it closes the previous one. */
         fun connect() {
             val previous = if (::connection.isInitialized) connection else null
             connection = view.onCreateInputConnection(EditorInfo())
             previous?.closeConnection()
+            reported = listOf(0, 0, -1, -1)
+            updates.clear()
+            expected = 0
+            cancelled = false
+        }
+
+        fun invalidate() {
+            cancelled = true
+        }
+
+        fun readUpdates() {
+            if (cancelled) {
+                cancelled = false
+                connection.finishComposingText()
+                expected = connection.getTextBeforeCursor(10_000, 0)!!.length
+                reported = listOf(expected, expected, -1, -1)
+                updates.clear()
+            }
+            while (updates.isNotEmpty()) {
+                val (old, new) = updates.removeFirst()
+                val moved = expected == old && old != new
+                if (moved || (new - old) * (expected - new) < 0) expected = new
+            }
+        }
+
+        fun commit(text: String) {
+            expected += text.length
+            if (!cancelled) connection.commitText(text, 1)
+        }
+
+        fun enterKey() {
+            expected++
+            if (!cancelled) connection.key(KeyEvent.KEYCODE_ENTER)
+        }
+
+        fun rewriteSyllable(text: String) {
+            val end = expected
+            expected += text.length - 1
+            if (!cancelled) connection.replaceText(end - 1, end, text, 1, null)
         }
     }
 
@@ -137,6 +202,61 @@ class TerminalViewInputTest {
     }
 
     @Test
+    fun syllablesAfterEnterOnAnEmptyLineAreNotRepeated() {
+        for (enter in listOf({ keyboard.commit("\n") }, { keyboard.enterKey() })) {
+            keyboard.connect()
+            val before = line
+            repeat(5) {
+                enter()
+                keyboard.readUpdates()
+            }
+            typeWord(readUpdates = true)
+            assertEquals(before + "\r".repeat(5) + "텍스트 ", line)
+        }
+    }
+
+    @Test
+    fun syllablesTypedBeforeTheKeyboardHearsOfEnterAreNotRepeated() {
+        keyboard.commit("ls")
+        keyboard.commit("\n")
+        typeWord(readUpdates = false)
+        assertEquals("$ ls\r텍스트 ", line)
+    }
+
+    @Test
+    fun syllablesAfterAnExtraKeyAreNotRepeated() {
+        for (extraKey in listOf(TerminalKey.TAB, TerminalKey.ENTER)) {
+            keyboard.commit("ls")
+            val before = line
+            view.sendKey(extraKey)
+            typeWord(readUpdates = false) // with positions from before the extra key
+            keyboard.readUpdates()
+            typeWord(readUpdates = true)
+            assertEquals(before + (if (extraKey == TerminalKey.TAB) "\t" else "\r") + "텍스트 ", line)
+        }
+    }
+
+    @Test
+    fun aControlKeyOnAnEmptyLineIsNotCountedAsText() {
+        view.modifiers.toggleCtrl()
+        keyboard.commit("c")
+        keyboard.readUpdates()
+        typeWord(readUpdates = true)
+        assertEquals("$ \u0003텍스트 ", line)
+    }
+
+    @Test
+    fun backspaceAfterEnterReachesTheRemoteOnce() {
+        keyboard.commit("ls")
+        keyboard.enterKey()
+        ic.key(KeyEvent.KEYCODE_DEL)
+        assertEquals("$ ls", line)
+        keyboard.readUpdates()
+        ic.key(KeyEvent.KEYCODE_DEL)
+        assertEquals("$ l", line)
+    }
+
+    @Test
     fun aLongCompositionOnTheLastRowStaysVisibleToItsEnd() {
         view.layout(0, 0, 400, 400)
         remote.emulator.feed("\r\n".repeat(60).toByteArray())
@@ -144,6 +264,37 @@ class TerminalViewInputTest {
         val shorter = screenshot()
         ic.setComposingText("가".repeat(120), 1)
         assertFalse(shorter.sameAs(screenshot()))
+    }
+
+    @Test
+    fun deletionAcrossALineBreakKeepsTheCompositionAfterIt() {
+        keyboard.enterKey()
+        ic.setComposingText("가", 1)
+        ic.deleteSurroundingText(2, 0)
+        assertEquals("\$가", line)
+    }
+
+    @Test
+    fun leavingTheLineRightAfterEnterMovesTheRemoteCursor() {
+        ic.commitText("ab", 1)
+        ic.batch {
+            key(KeyEvent.KEYCODE_ENTER)
+            setSelection(1, 1)
+        }
+        ic.commitText("x", 1)
+        assertEquals("$ axb\r", line)
+    }
+
+    /** 텍스트 on the 2-set layout, then a space. */
+    private fun typeWord(readUpdates: Boolean) {
+        keyboard.commit("ㅌ")
+        for (step in listOf("테", "텍", "텏", "텍스", "슽", "스트")) {
+            if (readUpdates) keyboard.readUpdates()
+            keyboard.rewriteSyllable(step)
+        }
+        if (readUpdates) keyboard.readUpdates()
+        keyboard.commit(" ")
+        keyboard.readUpdates()
     }
 
     private fun screenshot(): Bitmap =

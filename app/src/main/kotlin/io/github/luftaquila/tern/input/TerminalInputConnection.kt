@@ -23,8 +23,9 @@ import androidx.annotation.RequiresApi
  * InputConnection for the terminal. Behaves like a plain text field towards the IME — the
  * editable keeps everything the IME committed, and every change is reported back through
  * [InputMethodManager.updateSelection] — while [ImeTextProcessor] mirrors the editable onto
- * the remote line. The editable is only cleared at points where the remote line changes in a
- * way the IME cannot know about (Enter, arrows, Tab, Ctrl keys, paste); the IME is told then.
+ * the remote line. Line breaks the IME types stay in it as well. The editable is only cleared
+ * where the remote line changes in a way the IME cannot know about (arrows, Tab, Ctrl keys,
+ * paste); the IME is restarted then, so it cannot go on with positions in the old text.
  *
  * Soft composition: Gboard 18 composes Hangul without a composing span. It commits the first
  * jamo (`commitText("ㄱ")`) and then rewrites the syllable in place with `replaceText`
@@ -288,8 +289,8 @@ class TerminalInputConnection(
     }
 
     /**
-     * Forgets the editable after the remote line changed behind the IME's back. With
-     * [restartIme] the IME is restarted (needed when it may still hold a composition);
+     * Forgets the editable after the remote line changed behind the IME's back. [restartIme] is
+     * needed whenever the IME may still hold a composition or positions in the old text;
      * otherwise it is just told that the field is now empty.
      */
     fun resetEditable(restartIme: Boolean) {
@@ -298,14 +299,20 @@ class TerminalInputConnection(
         editable.clear()
         Selection.setSelection(editable, 0)
         processor.reset()
-        if (restartIme) {
-            reportedSelStart = -1
-            reportedSelEnd = -1
-            reportedCompStart = -1
-            reportedCompEnd = -1
-            imm.restartInput(view)
+        if (restartIme) restartIme() else reportSelection()
+    }
+
+    /** Makes the IME start over with the editable as it is now. */
+    fun restartIme() {
+        reportedSelStart = -1
+        reportedSelEnd = -1
+        reportedCompStart = -1
+        reportedCompEnd = -1
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Also cancels edits the IME sent before it got the new text, and keeps this connection.
+            imm.invalidateInput(view)
         } else {
-            reportSelection()
+            imm.restartInput(view)
         }
     }
 
@@ -369,20 +376,12 @@ class TerminalInputConnection(
             compStart,
             compEnd,
         )
-        if (needsReset) {
-            // A line break or a CTRL/ALT key went out: the remote line is no longer this text.
-            if (compStart >= 0) {
-                // The IME still holds a composition: restart it (posted, we are inside its call).
-                view.post { resetEditable(restartIme = true) }
-            } else {
-                resetEditable(restartIme = false)
-            }
+        if (needsReset || editable.length > MAX_EDITABLE && compStart < 0) {
+            val restartNow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            resetEditable(restartNow)
+            if (!restartNow) view.post { restartIme() } // restartInput not inside the IME's call
         } else {
-            if (editable.length > MAX_EDITABLE && compStart < 0) {
-                resetEditable(restartIme = false)
-            } else {
-                reportSelection()
-            }
+            reportSelection()
         }
     }
 
@@ -419,7 +418,7 @@ class TerminalInputConnection(
     companion object {
         private const val TAG = "TernIme"
 
-        /** Long lines without Enter: start over to keep diffs cheap (the remote is unaffected). */
+        /** Start over beyond this length to keep diffs cheap (the remote is unaffected). */
         private const val MAX_EDITABLE = 4000
 
         private fun isHangul(c: Char) = HangulKeymap.isHangul(c)

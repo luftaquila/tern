@@ -357,15 +357,62 @@ class ImeTextProcessorTest {
     }
 
     @Test
-    fun enterFromCommitTextSendsCarriageReturnAndResets() {
+    fun enterFromCommitTextSendsCarriageReturnAndStaysInTheField() {
         ic.commit("ls")
         ic.commit("\n")
         assertEquals("ls\r", remote)
-        assertEquals(1, ic.resets)
-        // A fresh line: the old text is no longer considered part of the field.
-        ic.commit("a")
+        assertEquals("ls\n", ic.text.toString())
+        ic.commitJamo("ㄱ")
+        ic.replaceText(3, 4, "가")
+        ic.commit(" ")
         ic.deleteBefore(1)
-        assertEquals("ls\r", remote)
+        assertEquals("ls\r가", remote)
+        assertEquals(0, ic.resets)
+    }
+
+    @Test
+    fun backspaceAtTheStartOfALineLeavesTheFinishedLine() {
+        ic.commit("가나\n")
+        ic.deleteBefore(1)
+        assertEquals("BS:1", sink.events.last())
+        assertEquals("", ic.text.toString(), "the IME cannot reopen the finished line")
+        ic.commit("다")
+        assertEquals("가나다", remote)
+    }
+
+    @Test
+    fun reopeningAFinishedLineSendsNothing() {
+        ic.commit("가나\n")
+        val sent = sink.events.size
+        ic.setComposingRegion(0, 2)
+        assertEquals(sent, sink.events.size)
+        assertEquals("", sink.preedit)
+        assertEquals(1, ic.resets)
+    }
+
+    @Test
+    fun severalLinesInOneCommit() {
+        ic.commit("a\nb\nc")
+        ic.deleteBefore(1)
+        assertEquals("a\rb\r", remote)
+        assertEquals(0, ic.resets)
+    }
+
+    @Test
+    fun enterInTheMiddleOfALineResetsTheField() {
+        ic.commit("abc")
+        ic.setSelection(1)
+        ic.commit("\n")
+        assertEquals("a\rbc", remote)
+        assertEquals(1, ic.resets)
+    }
+
+    @Test
+    fun enterInTheMiddleOfALineKeepsWhatIsComposedAfterIt() {
+        ic.commit("abc")
+        ic.setSelection(1)
+        ic.batch { commit("\n"); setComposing("가") }
+        assertEquals("a\r가bc", remote)
     }
 
     @Test

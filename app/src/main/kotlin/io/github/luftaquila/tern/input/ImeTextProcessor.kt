@@ -10,7 +10,7 @@ package io.github.luftaquila.tern.input
  * The InputConnection keeps a real, consistent editable — exactly what a normal text field
  * would contain — because IMEs (Gboard in particular) track what they committed and misbehave
  * when text silently disappears (e.g. swallowing the first backspace after a commit). This
- * class keeps [remote], a mirror of what the remote line received since the last reset, and
+ * class keeps [remote], a mirror of what the remote line received since it was started, and
  * after every IME edit computes the minimal operations (cursor moves, backspaces, typed text)
  * that turn the remote line into the editable's text.
  *
@@ -23,6 +23,9 @@ package io.github.luftaquila.tern.input
  *    immediately. Later changes by the IME (auto-correction) are fixed up by the same diff.
  *  - When an IME re-opens committed text for editing (e.g. backspacing into a Hangul word),
  *    that text leaves the remote and becomes preedit, then is re-sent when committed.
+ *
+ * A line break stays in the editable like any other text, so the IME's positions stay valid; the
+ * mirror goes on with the line after it.
  *
  * Pure Kotlin so it can be unit-tested on the JVM.
  */
@@ -55,7 +58,10 @@ class ImeTextProcessor(private val sink: Sink) {
     /** Send the printable-ASCII prefix of composing text immediately (see class docs). */
     var eagerAscii: Boolean = true
 
-    /** What the remote line received since the last [reset]. */
+    /** The start of the editable: lines that a line break has sent off, up to the current one. */
+    private var finished = ""
+
+    /** What the remote line received since the last line break or [reset]. */
     var remote: String = ""
         private set
 
@@ -70,15 +76,37 @@ class ImeTextProcessor(private val sink: Sink) {
      *
      * @param selStart/selEnd the editable's selection (cursor), -1 if unknown.
      * @param composingStart/composingEnd the composing span, -1 if none.
-     * @return true when the editable no longer describes the remote line (a line break or a
-     *   modified key was sent): the caller must clear it and call [reset].
+     * @return true when the editable no longer describes the remote line (a modified key was sent,
+     *   a line break in the middle of the line, or the IME edited a finished line): the caller
+     *   must clear it and call [reset].
      */
     fun sync(text: CharSequence, selStart: Int, selEnd: Int, composingStart: Int, composingEnd: Int): Boolean {
-        val s = text.toString()
+        val all = text.toString()
         val cs = minOf(composingStart, composingEnd)
         val ce = maxOf(composingStart, composingEnd)
-        val hasComposing = cs >= 0 && ce > cs && ce <= s.length
+        val hasComposing = cs >= 0 && ce > cs && ce <= all.length
+        val cursor = (if (selEnd >= 0) selEnd else all.length).coerceIn(0, all.length)
+        val start = finished.length
+        if (!all.startsWith(finished) || cursor < start || hasComposing && cs < start) {
+            // Backspace at the start of a line, for one: it still goes to the remote, which may
+            // join the lines, but what is on the remote line then is unknown.
+            remote = finished + remote
+            remoteCursor += start
+            finished = ""
+            applyTarget(all, cursor, allowModifiers = true)
+            setPreedit("")
+            return true
+        }
+        return if (hasComposing) {
+            syncLine(all.substring(start), cursor - start, cs - start, ce - start)
+        } else {
+            syncLine(all.substring(start), cursor - start, -1, -1)
+        }
+    }
 
+    /** [sync] for the current line [s], with positions in it. */
+    private fun syncLine(s: String, selection: Int, cs: Int, ce: Int): Boolean {
+        val hasComposing = cs >= 0
         if (hasComposing && sink.hasPendingModifiers()) {
             // CTRL/ALT armed from the extra-keys row: the first key the user composes is the
             // modified key (CTRL + ㅊ = Ctrl-C). Settle everything else, then send that key.
@@ -97,9 +125,15 @@ class ImeTextProcessor(private val sink: Sink) {
             cursor = cs + eager
         } else {
             target = s
-            cursor = (if (selEnd >= 0) selEnd else s.length).coerceIn(0, s.length)
+            cursor = selection
         }
         val reset = applyTarget(target, cursor, allowModifiers = true)
+        if (reset && hasComposing) {
+            // The caller clears the editable: what is still composed goes out as it is.
+            applyTarget(s, ce, allowModifiers = false)
+            setPreedit("")
+            return true
+        }
         setPreedit(if (hasComposing) s.substring(cs + eager, ce) else "")
         return reset
     }
@@ -121,6 +155,7 @@ class ImeTextProcessor(private val sink: Sink) {
 
     /** Forget the mirror without sending anything (the editable was cleared). */
     fun reset() {
+        finished = ""
         remote = ""
         remoteCursor = 0
         setPreedit("")
@@ -150,7 +185,20 @@ class ImeTextProcessor(private val sink: Sink) {
         }
         remote = target
         remoteCursor = targetEnd
-        if (lineBreak || modified) return true
+        if (modified) return true
+        if (lineBreak) {
+            val lineStart = target.indexOfLast { it == '\n' || it == '\r' } + 1
+            if (suffix > 0 || cursor < lineStart) {
+                // The line was sent off with text after the cursor, or the IME went back into it.
+                moveCursor(cursor)
+                return true
+            }
+            finished += target.substring(0, lineStart)
+            remote = target.substring(lineStart)
+            remoteCursor = remote.length
+            moveCursor(cursor - lineStart)
+            return false
+        }
         moveCursor(cursor)
         return false
     }

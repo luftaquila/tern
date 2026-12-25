@@ -42,12 +42,16 @@
 ## IME invariants
 - inputType `TYPE_CLASS_TEXT|NO_SUGGESTIONS|MULTI_LINE`; no `VISIBLE_PASSWORD`, no `TYPE_NULL`, no direct-keys mode
 - Committed text never deleted behind the IME; every editable change reported with `imm.updateSelection`
+  - Line breaks typed by the IME kept in the editable; `ImeTextProcessor` mirrors only the line after the last one (`ImeTextProcessor.finished`)
+  - Text removed by the app, or a CTRL/ALT key typed by the IME: editable cleared and the IME restarted (`TerminalInputConnection.restartIme`: `imm.invalidateInput`, `restartInput` before Android 13)
+  - No guessing of IME positions: `replaceText` and `setComposingRegion` ranges applied as given
 - `ImeTextProcessor`: editable diffed against the remote-line mirror; composing non-ASCII text preedit only, an ASCII prefix sent at once
 - Preedit drawn like terminal text, without underline or highlight
-- Line-changing input (Enter, arrows, Tab, Ctrl/Alt, paste, mouse) only through `TerminalView.lineChangingInput`
-  - Composition committed first, editable reset after; `restartInput` when a composition was active
+- Line-changing input (arrows, Tab, Ctrl/Alt, paste, mouse, Enter outside the IME) only through `TerminalView.lineChangingInput`
+  - Composition committed first, editable reset after; IME restarted when a composition was active or the app removed text
+- Enter from the IME only through `TerminalView.typeLineBreak`
 - Soft composition: the last Hangul char rewritten by Gboard's `replaceText` treated as composing by `TerminalInputConnection`, never reported to the IME
-  - Counts as composing for `restartInput`
+  - Counts as composing for the IME restart
 - Each IME edit method in its own batch
   - Edits of an open IME batch synced before anything is written to the remote directly (`TerminalInputConnection.flushBatch`)
 - One `ImeTextProcessor` for all connections of a `TerminalView`; the previous connection's composition committed and its text dropped (`TerminalInputConnection.detach`) in `onCreateInputConnection`

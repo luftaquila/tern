@@ -217,7 +217,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
             val predict = (imeProcessor.preedit.isNotEmpty() || pendingEcho.isNotEmpty()) &&
                 text.none { it < ' ' || it == '\u007f' }
             if (predict) predictEcho(text)
-            val applied = writeTyped(text, allowModifiers)
+            val applied = writeTyped(if ('\r' in text) text.replace("\r", enterSequence()) else text, allowModifiers)
             if (applied) clearPredictedEcho() // a modifier changed what was sent
             noteUserInput()
             return applied
@@ -1058,7 +1058,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
                 }
             }
 
-            override fun onImeEditorAction() = sendKey(TerminalKey.ENTER)
+            override fun onImeEditorAction() = sendKey(TerminalKey.ENTER, fromIme = true)
 
             override fun onImePaste() = pasteFromClipboard()
         })
@@ -1110,6 +1110,11 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         backend?.write(bytes)
     }
 
+    private fun enterSequence(): String {
+        val be = backend ?: return "\r"
+        return String(synchronized(be.lock) { be.emulator.encodeKey(TerminalKey.ENTER, 0) }, Charsets.UTF_8)
+    }
+
     private fun backspaceByte(): Byte = if (backspaceSendsCtrlH) 0x08 else 0x7F
 
     private fun noteUserInput() {
@@ -1152,15 +1157,16 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
     }
 
     /**
-     * Input that changes the remote line in ways the IME cannot follow (Enter, arrows, Tab,
-     * control keys, paste, clicks): the pending composition is sent first and the IME's text
-     * field is reset afterwards, so later backspaces/recompositions start from a clean slate.
+     * Input that changes the remote line in ways the IME cannot follow (arrows, Tab, control
+     * keys, paste, clicks): the pending composition is sent first and the IME's text field is
+     * reset afterwards, so later backspaces/recompositions start from a clean slate. The IME is
+     * restarted when text goes away without a key of its own ([fromIme]).
      */
-    private inline fun lineChangingInput(send: () -> Unit) {
+    private inline fun lineChangingInput(fromIme: Boolean = false, send: () -> Unit) {
         val ic = inputConnection
         val hadComposition = ic != null && commitComposition(ic)
         send()
-        ic?.resetEditable(restartIme = hadComposition)
+        ic?.resetEditable(restartIme = hadComposition || !fromIme && !ic.isEmpty)
         noteUserInput()
     }
 
@@ -1185,15 +1191,20 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
     fun sendKey(key: TerminalKey, extraModifiers: Int = 0, fromIme: Boolean = false) {
         val be = backend ?: return
         val mods = modifiers.bits() or extraModifiers
+        if (key == TerminalKey.ENTER && fromIme && extraModifiers == 0) {
+            inputConnection?.let {
+                typeLineBreak(it)
+                return
+            }
+        }
         if (key == TerminalKey.BACKSPACE && mods == 0) {
             val ic = inputConnection
             if (ic != null && !ic.hasComposingSpan) {
-                val softComposing = ic.isComposing
                 if (ic.deleteBackward()) {
                     // The mirrored deletion already sent the DEL (or nothing, for a soft-composed
-                    // syllable that was never sent). If that syllable went away behind the IME's
-                    // back (extra-keys ⌫ rather than the IME's own DEL), restart the IME.
-                    if (softComposing && !fromIme) ic.resetEditable(restartIme = true)
+                    // syllable that was never sent). Text that went away behind the IME's back
+                    // (extra-keys ⌫ rather than the IME's own DEL) restarts the IME.
+                    if (!fromIme) ic.resetEditable(restartIme = true)
                     noteUserInput()
                     return
                 }
@@ -1206,11 +1217,19 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
             }
             return
         }
-        lineChangingInput {
+        lineChangingInput(fromIme) {
             val bytes = synchronized(be.lock) { be.emulator.encodeKey(key, mods) }
             if (modifiers.isAnyActive) modifiers.consume()
             write(bytes)
         }
+    }
+
+    /** Enter on the keyboard: a line break in the IME's text field, like in any other. */
+    private fun typeLineBreak(ic: TerminalInputConnection) {
+        val composing = ic.hasComposingSpan
+        commitComposition(ic)
+        ic.insertText("\n") // sticky modifiers apply
+        if (composing) ic.restartIme()
     }
 
     /** Sends [text] exactly as given (extra-key macros containing Enter, ESC, ...). */
@@ -1288,7 +1307,12 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         val stickyMods = modifiers.bits()
         val char = if (stickyMods and KeyMod.SHIFT != 0) Character.toUpperCase(unicode) else unicode
         val allMods = (mods or stickyMods) and (KeyMod.CTRL or KeyMod.ALT)
-        if (allMods != 0 || stickyMods != 0) {
+        val ic = inputConnection
+        if (fromIme && ic != null && stickyMods != 0 && mods and (KeyMod.CTRL or KeyMod.ALT) == 0) {
+            // Typed into the field like committed text, which applies the sticky modifiers.
+            commitComposition(ic)
+            ic.insertText(String(Character.toChars(unicode)))
+        } else if (allMods != 0 || stickyMods != 0) {
             lineChangingInput {
                 val bytes = if (allMods != 0) {
                     synchronized(be.lock) { be.emulator.encodeCodePoint(char, allMods) }
