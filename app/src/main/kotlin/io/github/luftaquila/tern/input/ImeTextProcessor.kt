@@ -104,10 +104,19 @@ class ImeTextProcessor(private val sink: Sink) {
         return reset
     }
 
-    /** The IME deleted text before the start of the editable: it goes straight to the remote. */
+    /**
+     * The IME deleted text outside the editable: it goes straight to the remote, from the start
+     * or end of what the editable covers. The next [sync] puts the remote cursor back.
+     */
     fun deleteBeyondEditable(before: Int, after: Int) {
-        if (before > 0) sink.sendBackspaces(before)
-        if (after > 0) sink.sendForwardDeletes(after)
+        if (before > 0) {
+            moveCursor(0)
+            sink.sendBackspaces(before)
+        }
+        if (after > 0) {
+            moveCursor(remote.length)
+            sink.sendForwardDeletes(after)
+        }
     }
 
     /** Forget the mirror without sending anything (the editable was cleared). */

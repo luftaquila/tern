@@ -55,6 +55,10 @@ android {
         compose = true
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true // TerminalView loads its fonts
+    }
+
     packaging {
         resources {
             // BouncyCastle jars (bcprov/bcpkix/bcutil) ship identical license files.
@@ -91,4 +95,5 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     testImplementation(libs.kotlin.test.junit)
+    testImplementation(libs.robolectric)
 }

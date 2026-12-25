@@ -194,6 +194,12 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
     private val imm = context.getSystemService(InputMethodManager::class.java)
     private var inputConnection: TerminalInputConnection? = null
     private var scrollOffset = 0
+
+    /** Rows the screen is drawn higher so that text not echoed yet fits above the bottom edge. */
+    private var inputLift = 0
+
+    /** Added to an emulator row, the row of the view it is drawn at. */
+    private val viewOffset: Int get() = scrollOffset - inputLift
     private var scrollRemainder = 0f
     private var lastScrolledLines = 0L
     private var cursorVisiblePhase = true
@@ -380,18 +386,22 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
 
             val visibleRows = min(rows, em.rows)
             val cols = min(columns, em.columns)
+            reconcileEcho(em)
+            val input = pendingEcho.toString() + imeProcessor.preedit
+            inputLift = if (input.isEmpty() || scrollOffset > 0) {
+                0
+            } else {
+                (layoutInput(em, input, cols) { _, _, _, _ -> }.first - (visibleRows - 1)).coerceAtLeast(0)
+            }
             for (screenRow in 0 until visibleRows) {
-                val row = screenRow - scrollOffset
+                val row = screenRow - viewOffset
                 if (row < -em.historySize || row >= em.rows) continue
                 drawRow(canvas, em, em.getRow(row), screenRow, cols, defaultBg)
             }
             drawSelection(canvas, em)
             drawLink(canvas, em)
-            reconcileEcho(em)
-            val preedit = imeProcessor.preedit
-            val echo = pendingEcho.toString()
-            if (preedit.isNotEmpty() || echo.isNotEmpty()) {
-                drawInputOverlay(canvas, em, echo, preedit, cols, defaultBg)
+            if (input.isNotEmpty()) {
+                drawInputOverlay(canvas, em, input, cols, defaultBg)
             } else {
                 drawCursor(canvas, em, cols)
             }
@@ -769,7 +779,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
 
     private fun drawCursor(canvas: Canvas, em: TerminalEmulator, cols: Int) {
         if (!em.isCursorVisible) return
-        val screenRow = em.cursorRow + scrollOffset
+        val screenRow = em.cursorRow + viewOffset
         if (screenRow !in 0 until min(rows, em.rows)) return
         val col = em.cursorCol.coerceIn(0, cols - 1)
         drawCursorAt(canvas, em, screenRow, col, em.getRow(em.cursorRow))
@@ -828,51 +838,73 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
     }
 
     /**
-     * Text that is on its way to the remote, drawn at the cursor exactly like terminal text and
-     * wrapping at the right edge, followed by the cursor: [echo] (sent, echo not yet arrived)
-     * and then the IME composition [preedit] (not sent yet). Composing text deliberately looks
-     * like any other text (no underline or highlight).
+     * Places [text] in cells from the cursor on, wrapping at the right edge like the remote's
+     * echo of it: [place] gets each code point with its row, column and width in cells.
+     * @return the row and column of the cursor after the text. Rows are emulator rows and go on
+     *   past the last one.
      */
-    private fun drawInputOverlay(canvas: Canvas, em: TerminalEmulator, echo: String, preedit: String, cols: Int, defaultBg: Int) {
-        var screenRow = em.cursorRow + scrollOffset
+    private inline fun layoutInput(
+        em: TerminalEmulator,
+        text: String,
+        cols: Int,
+        place: (cp: Int, row: Int, col: Int, w: Int) -> Unit,
+    ): Pair<Int, Int> {
+        var row = em.cursorRow
         var col = em.cursorCol.coerceIn(0, cols - 1)
         if (em.isCursorPendingWrap) {
             // The next character would land on the following line.
             col = 0
-            screenRow++
+            row++
         }
-        em.resolveColors(TextStyle.DEFAULT, colors)
-        val fg = colors[0]
-        val text = echo + preedit
         var i = 0
-        while (i < text.length && screenRow < rows) {
+        while (i < text.length) {
             val cp = text.codePointAt(i)
             i += Character.charCount(cp)
             val w = WcWidth.width(cp).coerceAtLeast(1)
             if (col + w > cols) {
                 col = 0
-                screenRow++
-                if (screenRow >= rows) break
+                row++
             }
-            val left = cellX(col)
-            val right = cellX(col + w)
-            val top = cellY(screenRow)
-            fillPaint.color = defaultBg
-            canvas.drawRect(left, top, right, top + cellHeight, fillPaint)
-            applyTextStyle(fg, 0)
-            val glyph = String(Character.toChars(cp))
-            when (glyphSource(cp)) {
-                SRC_ICON -> drawIcon(canvas, glyph, left, w, top + baseline)
-                SRC_FALLBACK, SRC_SYMBOL -> drawCellText(canvas, glyph, left, right - left, top + baseline, paintFor(glyphSource(cp), null))
-                else -> drawCellText(canvas, glyph, left, right - left, top + baseline)
-            }
+            place(cp, row, col, w)
             col += w
         }
         if (col >= cols) {
             col = 0
-            screenRow++
+            row++
         }
-        if (screenRow < rows && em.isCursorVisible) drawCursorAt(canvas, em, screenRow, col, line = null)
+        return row to col
+    }
+
+    /**
+     * Text that is on its way to the remote, drawn at the cursor exactly like terminal text and
+     * followed by the cursor: [input] is the predicted echo (sent, echo not yet arrived) and then
+     * the IME composition (not sent yet). Composing text deliberately looks like any other text
+     * (no underline or highlight).
+     */
+    private fun drawInputOverlay(canvas: Canvas, em: TerminalEmulator, input: String, cols: Int, defaultBg: Int) {
+        em.resolveColors(TextStyle.DEFAULT, colors)
+        val fg = colors[0]
+        val (endRow, endCol) = layoutInput(em, input, cols) { cp, row, col, w ->
+            val screenRow = row + viewOffset
+            if (screenRow in 0 until rows) drawInputCell(canvas, cp, screenRow, col, w, fg, defaultBg)
+        }
+        val cursorRow = endRow + viewOffset
+        if (cursorRow in 0 until rows && em.isCursorVisible) drawCursorAt(canvas, em, cursorRow, endCol, line = null)
+    }
+
+    private fun drawInputCell(canvas: Canvas, cp: Int, screenRow: Int, col: Int, w: Int, fg: Int, defaultBg: Int) {
+        val left = cellX(col)
+        val right = cellX(col + w)
+        val top = cellY(screenRow)
+        fillPaint.color = defaultBg
+        canvas.drawRect(left, top, right, top + cellHeight, fillPaint)
+        applyTextStyle(fg, 0)
+        val glyph = String(Character.toChars(cp))
+        when (glyphSource(cp)) {
+            SRC_ICON -> drawIcon(canvas, glyph, left, w, top + baseline)
+            SRC_FALLBACK, SRC_SYMBOL -> drawCellText(canvas, glyph, left, right - left, top + baseline, paintFor(glyphSource(cp), null))
+            else -> drawCellText(canvas, glyph, left, right - left, top + baseline)
+        }
     }
 
     // =====================================================================================
@@ -1011,6 +1043,11 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         outAttrs.initialSelStart = 0
         outAttrs.initialSelEnd = 0
         outAttrs.initialCapsMode = 0
+        // Android closes the previous connection only after this one was created.
+        inputConnection?.let {
+            commitComposition(it)
+            it.detach()
+        }
         imeProcessor.reset()
         val ic = TerminalInputConnection(this, imeProcessor, object : TerminalInputConnection.Callbacks {
             override fun onImeKeyEvent(event: KeyEvent) {
@@ -1501,7 +1538,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         val em = be.emulator
         val col = ((x - padX) / cellWidth).toInt().coerceIn(0, columns - 1)
         val screenRow = ((y - padY) / cellHeight).toInt().coerceIn(0, rows - 1)
-        val row = (screenRow - scrollOffset).coerceIn(-em.historySize, em.rows - 1)
+        val row = (screenRow - viewOffset).coerceIn(-em.historySize, em.rows - 1)
         return (em.scrolledLines + row) to col
     }
 
@@ -1548,7 +1585,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         if (!selecting) return
         val s = orderedSelection()
         fillPaint.color = em.colorScheme.selection
-        val firstVisible = em.scrolledLines - scrollOffset
+        val firstVisible = em.scrolledLines - viewOffset
         for (screenRow in 0 until min(rows, em.rows)) {
             val line = firstVisible + screenRow
             if (line < s[0] || line > s[2]) continue
@@ -1582,7 +1619,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         val be = backend ?: return DRAG_NONE
         val em = be.emulator
         val s = orderedSelection()
-        val firstVisible = em.scrolledLines - scrollOffset
+        val firstVisible = em.scrolledLines - viewOffset
         val r = HANDLE_RADIUS_DP * density
         val slop = r * 2.5f
         val sx = cellX(s[1].toInt()) - r
@@ -1706,7 +1743,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
                 }
                 val em = be.emulator
                 val s = orderedSelection()
-                val firstVisible = em.scrolledLines - scrollOffset
+                val firstVisible = em.scrolledLines - viewOffset
                 val top = cellY((s[0] - firstVisible).toInt().coerceIn(0, rows - 1))
                 val bottom = cellY((s[2] - firstVisible).toInt().coerceIn(0, rows - 1)) + cellHeight
                 val left = if (s[0] == s[2]) cellX(s[1].toInt()) else padX.toFloat()
@@ -1748,7 +1785,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
         if (col !in 0 until columns || screenRow !in 0 until rows) return null
         return synchronized(be.lock) {
             val em = be.emulator
-            TerminalLinks.linkAt(em, screenRow - scrollOffset, col)?.let {
+            TerminalLinks.linkAt(em, screenRow - viewOffset, col)?.let {
                 ShownLink(it, em.scrolledLines, it.isHyperlink && !TerminalLinks.showsAddress(em, it))
             }
         }
@@ -1764,7 +1801,7 @@ class TerminalView(context: Context, val modifiers: StickyModifiers) : View(cont
 
     /** The screen row of a row of [shown], which output may have scrolled since. */
     private fun screenRowOf(shown: ShownLink, row: Int, em: TerminalEmulator): Long =
-        shown.base + row - em.scrolledLines + scrollOffset
+        shown.base + row - em.scrolledLines + viewOffset
 
     private fun drawLink(canvas: Canvas, em: TerminalEmulator) {
         val shown = shownLink ?: return

@@ -400,6 +400,17 @@ class ImeTextProcessorTest {
     }
 
     @Test
+    fun deletionInFrontOfACompositionKeepsWhatWasSentOfIt() {
+        sink.remote.insert("x ")
+        ic.setComposing("git 상태")
+        assertEquals("x git ", remote)
+        ic.deleteBefore(1)
+        assertEquals("xgit ", remote)
+        ic.finish()
+        assertEquals("xgit 상태", remote)
+    }
+
+    @Test
     fun surrogatePairsCountAsOneCharacter() {
         ic.commit("a\uD83D\uDE00") // a + 😀
         ic.deleteBefore(2)

@@ -161,7 +161,7 @@ class TerminalInputConnection(
         val localBefore = minOf(beforeLength.coerceAtLeast(0), start)
         val localAfter = minOf(afterLength.coerceAtLeast(0), editable.length - end)
         if (localBefore > 0 || localAfter > 0) super.deleteSurroundingText(localBefore, localAfter)
-        processor.deleteBeyondEditable(beforeLength - localBefore, afterLength - localAfter)
+        deleteBeyondEditable(beforeLength - localBefore, afterLength - localAfter)
         endBatchEdit() // a deleted soft syllable was never sent; sync drops it (validSoftRange)
         return true
     }
@@ -175,7 +175,7 @@ class TerminalInputConnection(
         val localBefore = minOf(beforeLength.coerceAtLeast(0), availBefore)
         val localAfter = minOf(afterLength.coerceAtLeast(0), availAfter)
         if (localBefore > 0 || localAfter > 0) super.deleteSurroundingTextInCodePoints(localBefore, localAfter)
-        processor.deleteBeyondEditable(beforeLength - localBefore, afterLength - localAfter)
+        deleteBeyondEditable(beforeLength - localBefore, afterLength - localAfter)
         endBatchEdit()
         return true
     }
@@ -255,18 +255,36 @@ class TerminalInputConnection(
             else -> false
         }
         endBatchEdit()
+        if (!deleted) flushBatch() // the caller's backspace goes out after the edits before it
         return deleted
     }
 
-    /** Sends any pending composition. @return true if there was one (the IME must then be restarted). */
+    /**
+     * Sends any pending composition, and whatever else the IME edited so far in a batch that is
+     * still open: the caller is about to write to the remote itself.
+     * @return true if there was a composition (the IME must then be restarted).
+     */
     fun commitComposition(): Boolean {
         val composing = getComposingSpanStart(editable) >= 0 || validSoftRange() != null || processor.preedit.isNotEmpty()
-        if (!composing) return false
-        beginBatchEdit()
+        if (composing) {
+            beginBatchEdit()
+            clearSoft()
+            super.finishComposingText()
+            endBatchEdit()
+        }
+        flushBatch()
+        return composing
+    }
+
+    /**
+     * Another connection takes over the remote line: forgets the text, so closing this
+     * connection later does not send it again.
+     */
+    fun detach() {
         clearSoft()
-        super.finishComposingText()
-        endBatchEdit()
-        return true
+        removeComposingSpans(editable)
+        editable.clear()
+        Selection.setSelection(editable, 0)
     }
 
     /**
@@ -325,6 +343,18 @@ class TerminalInputConnection(
             return null
         }
         return softStart until softEnd
+    }
+
+    /** Syncs inside an open IME batch, for input that is written to the remote right away. */
+    private fun flushBatch() {
+        if (batchDepth > 0) sync()
+    }
+
+    private fun deleteBeyondEditable(before: Int, after: Int) {
+        if (before <= 0 && after <= 0) return
+        // A composition stays behind the deleted text, so it must not be sent before the deletion.
+        if (!hasComposingSpan) flushBatch()
+        processor.deleteBeyondEditable(before, after)
     }
 
     private fun sync() {

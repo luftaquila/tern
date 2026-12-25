@@ -49,6 +49,8 @@
 - Soft composition: the last Hangul char rewritten by Gboard's `replaceText` treated as composing by `TerminalInputConnection`, never reported to the IME
   - Counts as composing for `restartInput`
 - Each IME edit method in its own batch
+  - Edits of an open IME batch synced before anything is written to the remote directly (`TerminalInputConnection.flushBatch`)
+- One `ImeTextProcessor` for all connections of a `TerminalView`; the previous connection's composition committed and its text dropped (`TerminalInputConnection.detach`) in `onCreateInputConnection`
 - Pending composition sent without sticky modifiers (`TerminalView.commitComposition`); arming CTRL/ALT commits the composition first
 - Leaving the terminal screen only through `exitTerminal`: composition committed and keyboard hidden first
 - Predicted echo (`TerminalView.pendingEcho`) consumed as the cursor advances over it, also when the echo arrives in pieces; dropped on any other cursor movement or timeout
@@ -69,6 +71,8 @@
 - Terminal view sized for the keyboard's final position (`WindowInsets.imeAnimationTarget`), not the animated inset; cut off by its box while the keyboard moves
 - Emulator resized on every view size change; the remote told (`TerminalBackend.reportSize`) only once the view size stops changing (`TerminalView.SIZE_REPORT_DELAY_MS`), never per animation frame
 - `TerminalView.onDraw` clipped to its bounds; no `canvas.drawColor`
+- Predicted echo and preedit reaching below the last row: the whole screen drawn higher (`TerminalView.inputLift`)
+  - Emulator rows and view rows converted only with `TerminalView.viewOffset`
 - Box drawing, block elements and Powerline glyphs from `BoxDrawing.kt`, not the font
 - Cells with combining marks NFC-normalized before drawing
 - Bundled fonts unmodified, each with its license in `app/src/main/assets/licenses` and the licenses screen
@@ -154,6 +158,7 @@
 - `./gradlew test`; `./gradlew :app:assembleRelease` for R8
 - Tests on behavior seen outside the code: screen contents, bytes a program or the server receives, the remote line after IME input, settings after migration
   - No tests pinning internals or timing
+- Keyboard call sequences tested on the real `TerminalView` with Robolectric (`TerminalViewInputTest`)
 - Passing JVM tests do not verify keyboard behavior; IME changes checked on a device with Gboard
 - kitty placeholders inside tmux checked with tmux `allow-passthrough on` and the `RGB` terminal feature
 - UI text checked on a device for a lone word wrapped onto a second line
